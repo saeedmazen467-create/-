@@ -1,0 +1,465 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private user account metadata isolated from role and subscription authority.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "discordUsername": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "photoURL", "discordUsername", "createdAt", "updatedAt"]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "Authoritative subscription document controlling access to the Discord bot hosting panel.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "planId": {
+          "type": "string",
+          "enum": ["starter", "pro", "enterprise"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended", "expired"]
+        },
+        "maxBots": {
+          "type": "integer"
+        },
+        "maxRamMb": {
+          "type": "integer"
+        },
+        "maxStorageMb": {
+          "type": "integer"
+        },
+        "activatedByCode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "startsAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "userEmail",
+        "displayName",
+        "planId",
+        "status",
+        "maxBots",
+        "maxRamMb",
+        "maxStorageMb",
+        "activatedByCode",
+        "startsAt",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SubscriptionRequest": {
+      "title": "Subscription Request",
+      "description": "Pending subscription, renewal, or upgrade request awaiting admin approval.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "discordUsername": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "planId": {
+          "type": "string",
+          "enum": ["starter", "pro", "enterprise"]
+        },
+        "billingCycle": {
+          "type": "string",
+          "enum": ["monthly", "quarterly", "yearly"]
+        },
+        "requestType": {
+          "type": "string",
+          "enum": ["new", "upgrade", "renew"]
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "adminNote": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "userEmail",
+        "displayName",
+        "discordUsername",
+        "planId",
+        "billingCycle",
+        "requestType",
+        "note",
+        "status",
+        "adminNote",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActivationCode": {
+      "title": "Activation Code",
+      "description": "Admin-generated single-use key that atomically activates a subscription.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "planId": {
+          "type": "string",
+          "enum": ["starter", "pro", "enterprise"]
+        },
+        "durationDays": {
+          "type": "integer"
+        },
+        "isUsed": {
+          "type": "boolean"
+        },
+        "usedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "usedByEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "code",
+        "planId",
+        "durationDays",
+        "isUsed",
+        "usedBy",
+        "usedByEmail",
+        "createdBy",
+        "note",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DiscordBot": {
+      "title": "Discord Bot",
+      "description": "Hosted Discord bot configuration and live state metadata.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "runtime": {
+          "type": "string",
+          "enum": ["nodejs20", "python312", "bun1"]
+        },
+        "template": {
+          "type": "string",
+          "enum": ["moderation", "music", "tickets", "welcome", "custom"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "offline", "starting", "error"]
+        },
+        "clientId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "startCommand": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "ramLimitMb": {
+          "type": "integer"
+        },
+        "cpuLimitPct": {
+          "type": "integer"
+        },
+        "autoRestart": {
+          "type": "boolean"
+        },
+        "guildCount": {
+          "type": "integer"
+        },
+        "pingMs": {
+          "type": "integer"
+        },
+        "uptimeSeconds": {
+          "type": "integer"
+        },
+        "lastStartedAtMs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "description",
+        "runtime",
+        "template",
+        "status",
+        "clientId",
+        "startCommand",
+        "ramLimitMb",
+        "cpuLimitPct",
+        "autoRestart",
+        "guildCount",
+        "pingMs",
+        "uptimeSeconds",
+        "lastStartedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BotFile": {
+      "title": "Bot File",
+      "description": "Editable source or configuration file stored inside a hosted bot container.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "language": {
+          "type": "string",
+          "enum": ["javascript", "typescript", "python", "json", "text", "env"]
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 60000
+        },
+        "sizeBytes": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["path", "language", "content", "sizeBytes", "updatedAt"]
+    },
+    "BotEnvVar": {
+      "title": "Bot Environment Variable",
+      "description": "Environment variable key/value entry scoped to a single hosted bot.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Z][A-Z0-9_]*$"
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "isSecret": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["key", "value", "isSecret", "updatedAt"]
+    },
+    "BotLog": {
+      "title": "Bot Console Log",
+      "description": "Timestamped console log line associated with a hosted bot.",
+      "type": "object",
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": ["info", "warn", "error", "cmd", "system"]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "timestampMs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["level", "message", "timestampMs", "createdAt"]
+    },
+    "AdminMarker": {
+      "title": "Admin Marker",
+      "description": "Server/owner-managed administrator registry marker.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Explicit administrator UID allowlist."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account records restricted to owner or admin."
+    },
+    "/subscriptions/{uid}": {
+      "schema": { "$ref": "#/entities/Subscription" },
+      "description": "Authoritative subscription status gating access to bot hosting resources."
+    },
+    "/subscription_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/SubscriptionRequest" },
+      "description": "User requests for new subscriptions, renewals, or plan upgrades."
+    },
+    "/activation_codes/{codeId}": {
+      "schema": { "$ref": "#/entities/ActivationCode" },
+      "description": "Single-use activation keys redeemable atomically for subscriptions."
+    },
+    "/bots/{botId}": {
+      "schema": { "$ref": "#/entities/DiscordBot" },
+      "description": "Hosted Discord bot records owned by active subscribers."
+    },
+    "/bots/{botId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/BotFile" },
+      "description": "Source and config files inside a hosted bot container."
+    },
+    "/bots/{botId}/envVars/{envId}": {
+      "schema": { "$ref": "#/entities/BotEnvVar" },
+      "description": "Environment variables scoped to a hosted bot."
+    },
+    "/bots/{botId}/logs/{logId}": {
+      "schema": { "$ref": "#/entities/BotLog" },
+      "description": "Console output logs for a hosted bot."
+    }
+  }
+}

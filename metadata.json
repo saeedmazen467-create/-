@@ -1,0 +1,6 @@
+{
+  "name": "مدار هوست",
+  "description": "منصة متكاملة لاستضافة وإدارة بوتات ديسكورد مع لوحة تحكم كاملة ونظام اشتراكات مغلق.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

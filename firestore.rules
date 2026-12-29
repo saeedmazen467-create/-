@@ -1,0 +1,475 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Global Hardened Helpers
+    // ---------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdminEmail() {
+      return isVerified() &&
+        request.auth.token.email is string &&
+        request.auth.token.email == 'saeedmazen467@gmail.com';
+    }
+
+    function isAdmin() {
+      return isAdminEmail() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function hasActiveSubscription() {
+      return isAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/subscriptions/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/subscriptions/$(request.auth.uid)).data.status == 'active' &&
+        get(/databases/$(database)/documents/subscriptions/$(request.auth.uid)).data.expiresAt > request.time
+      );
+    }
+
+    function isValidPlan(planId) {
+      return planId in ['starter', 'pro', 'enterprise'];
+    }
+
+    function isPlanQuotaValid(planId, maxBots, maxRamMb, maxStorageMb) {
+      return (planId == 'starter' && maxBots == 2 && maxRamMb == 1024 && maxStorageMb == 5120) ||
+             (planId == 'pro' && maxBots == 6 && maxRamMb == 4096 && maxStorageMb == 20480) ||
+             (planId == 'enterprise' && maxBots == 20 && maxRamMb == 16384 && maxStorageMb == 102400);
+    }
+
+    // ---------------------------------------------------------
+    // Entity Validation Blueprints
+    // ---------------------------------------------------------
+    function isValidAdminMarker(data) {
+      return data.keys().hasAll(['uid', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'photoURL', 'discordUsername', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'discordUsername', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() <= 100 &&
+        data.email is string && data.email.size() <= 200 &&
+        data.photoURL is string && data.photoURL.size() <= 500 &&
+        data.discordUsername is string && data.discordUsername.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubscription(data) {
+      return data.keys().hasAll([
+          'userId', 'userEmail', 'displayName', 'planId', 'status',
+          'maxBots', 'maxRamMb', 'maxStorageMb', 'activatedByCode',
+          'startsAt', 'expiresAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'userEmail', 'displayName', 'planId', 'status',
+          'maxBots', 'maxRamMb', 'maxStorageMb', 'activatedByCode',
+          'startsAt', 'expiresAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.userEmail is string && data.userEmail.size() <= 200 &&
+        data.displayName is string && data.displayName.size() <= 100 &&
+        isValidPlan(data.planId) &&
+        data.status in ['active', 'suspended', 'expired'] &&
+        data.maxBots is int && data.maxBots >= 1 && data.maxBots <= 50 &&
+        data.maxRamMb is int && data.maxRamMb >= 512 && data.maxRamMb <= 32768 &&
+        data.maxStorageMb is int && data.maxStorageMb >= 1024 && data.maxStorageMb <= 102400 &&
+        data.activatedByCode is string && data.activatedByCode.size() <= 64 &&
+        data.startsAt is timestamp &&
+        data.expiresAt is timestamp &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubscriptionRequest(data) {
+      return data.keys().hasAll([
+          'userId', 'userEmail', 'displayName', 'discordUsername',
+          'planId', 'billingCycle', 'requestType', 'note',
+          'status', 'adminNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'userEmail', 'displayName', 'discordUsername',
+          'planId', 'billingCycle', 'requestType', 'note',
+          'status', 'adminNote', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        data.userEmail is string && data.userEmail.size() <= 200 &&
+        data.displayName is string && data.displayName.size() <= 100 &&
+        data.discordUsername is string && data.discordUsername.size() <= 80 &&
+        isValidPlan(data.planId) &&
+        data.billingCycle in ['monthly', 'quarterly', 'yearly'] &&
+        data.requestType in ['new', 'upgrade', 'renew'] &&
+        data.note is string && data.note.size() <= 500 &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        data.adminNote is string && data.adminNote.size() <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidActivationCode(data) {
+      return data.keys().hasAll([
+          'code', 'planId', 'durationDays', 'isUsed', 'usedBy',
+          'usedByEmail', 'createdBy', 'note', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'code', 'planId', 'durationDays', 'isUsed', 'usedBy',
+          'usedByEmail', 'createdBy', 'note', 'createdAt', 'updatedAt'
+        ]) &&
+        data.code is string && data.code.size() >= 6 && data.code.size() <= 40 && data.code.matches('^[A-Z0-9\\-]+$') &&
+        isValidPlan(data.planId) &&
+        data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 3650 &&
+        data.isUsed is bool &&
+        data.usedBy is string && data.usedBy.size() <= 128 &&
+        data.usedByEmail is string && data.usedByEmail.size() <= 200 &&
+        isValidId(data.createdBy) &&
+        data.note is string && data.note.size() <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBot(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'description', 'runtime', 'template', 'status',
+          'clientId', 'startCommand', 'ramLimitMb', 'cpuLimitPct', 'autoRestart',
+          'guildCount', 'pingMs', 'uptimeSeconds', 'lastStartedAtMs',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'name', 'description', 'runtime', 'template', 'status',
+          'clientId', 'startCommand', 'ramLimitMb', 'cpuLimitPct', 'autoRestart',
+          'guildCount', 'pingMs', 'uptimeSeconds', 'lastStartedAtMs',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 60 &&
+        data.description is string && data.description.size() <= 240 &&
+        data.runtime in ['nodejs20', 'python312', 'bun1'] &&
+        data.template in ['moderation', 'music', 'tickets', 'welcome', 'custom'] &&
+        data.status in ['online', 'offline', 'starting', 'error'] &&
+        data.clientId is string && data.clientId.size() <= 40 &&
+        data.startCommand is string && data.startCommand.size() >= 1 && data.startCommand.size() <= 120 &&
+        data.ramLimitMb is int && data.ramLimitMb >= 128 && data.ramLimitMb <= 16384 &&
+        data.cpuLimitPct is int && data.cpuLimitPct >= 25 && data.cpuLimitPct <= 400 &&
+        data.autoRestart is bool &&
+        data.guildCount is int && data.guildCount >= 0 && data.guildCount <= 100000 &&
+        data.pingMs is int && data.pingMs >= 0 && data.pingMs <= 10000 &&
+        data.uptimeSeconds is int && data.uptimeSeconds >= 0 && data.uptimeSeconds <= 100000000 &&
+        data.lastStartedAtMs is int && data.lastStartedAtMs >= 0 && data.lastStartedAtMs <= 9999999999999 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBotFile(data) {
+      return data.keys().hasAll(['path', 'language', 'content', 'sizeBytes', 'updatedAt']) &&
+        data.keys().hasOnly(['path', 'language', 'content', 'sizeBytes', 'updatedAt']) &&
+        data.path is string && data.path.size() >= 1 && data.path.size() <= 120 &&
+        data.language in ['javascript', 'typescript', 'python', 'json', 'text', 'env'] &&
+        data.content is string && data.content.size() <= 60000 &&
+        data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 100000 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBotEnvVar(data) {
+      return data.keys().hasAll(['key', 'value', 'isSecret', 'updatedAt']) &&
+        data.keys().hasOnly(['key', 'value', 'isSecret', 'updatedAt']) &&
+        data.key is string && data.key.size() >= 1 && data.key.size() <= 64 && data.key.matches('^[A-Z][A-Z0-9_]*$') &&
+        data.value is string && data.value.size() <= 2000 &&
+        data.isSecret is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBotLog(data) {
+      return data.keys().hasAll(['level', 'message', 'timestampMs', 'createdAt']) &&
+        data.keys().hasOnly(['level', 'message', 'timestampMs', 'createdAt']) &&
+        data.level in ['info', 'warn', 'error', 'cmd', 'system'] &&
+        data.message is string && data.message.size() <= 1000 &&
+        data.timestampMs is int && data.timestampMs >= 0 && data.timestampMs <= 9999999999999 &&
+        data.createdAt is timestamp;
+    }
+
+    // Master Gate helper for Bot subcollections
+    function canAccessBot(botId) {
+      return isAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/bots/$(botId)) &&
+        get(/databases/$(database)/documents/bots/$(botId)).data.ownerId == request.auth.uid &&
+        hasActiveSubscription()
+      );
+    }
+
+    // Atomic redemption check with strict expiration duration cap
+    function isAtomicCodeRedemption(uid, baseTime) {
+      let codeId = incoming().activatedByCode;
+      let codePath = /databases/$(database)/documents/activation_codes/$(codeId);
+      return isVerified() &&
+        isOwner(uid) &&
+        isValidId(codeId) &&
+        codeId.size() >= 6 &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'active' &&
+        incoming().expiresAt > request.time &&
+        incoming().updatedAt == request.time &&
+        exists(codePath) &&
+        get(codePath).data.isUsed == false &&
+        get(codePath).data.planId == incoming().planId &&
+        incoming().expiresAt <= baseTime + duration.value(get(codePath).data.durationDays + 1, 'd') &&
+        isPlanQuotaValid(incoming().planId, incoming().maxBots, incoming().maxRamMb, incoming().maxStorageMb) &&
+        getAfter(codePath).data.isUsed == true &&
+        getAfter(codePath).data.usedBy == request.auth.uid;
+    }
+
+    // ---------------------------------------------------------
+    // /admins/{uid}
+    // ---------------------------------------------------------
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(uid) && isValidAdminMarker(incoming()) && incoming().uid == uid && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // ---------------------------------------------------------
+    // /users/{uid} (PII strictly isolated)
+    // ---------------------------------------------------------
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(uid) && isOwner(uid) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(uid) && isValidUserProfile(incoming()) && (
+        (isOwner(uid) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'discordUsername', 'email', 'updatedAt'])) ||
+        (isAdmin() &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'discordUsername', 'email', 'updatedAt']))
+      );
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // ---------------------------------------------------------
+    // /subscriptions/{uid} (Authoritative Hosting Access Gate)
+    // ---------------------------------------------------------
+    match /subscriptions/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid) && isValidSubscription(incoming()) && (
+        (isAdmin() && incoming().userId == uid && incoming().createdAt == request.time && incoming().updatedAt == request.time) ||
+        (isAtomicCodeRedemption(uid, request.time) && incoming().createdAt == request.time)
+      );
+      allow update: if isValidId(uid) && isValidSubscription(incoming()) && (
+        (isAdmin() &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'userEmail', 'displayName', 'planId', 'status',
+            'maxBots', 'maxRamMb', 'maxStorageMb', 'activatedByCode',
+            'startsAt', 'expiresAt', 'updatedAt'
+          ])) ||
+        (isAtomicCodeRedemption(uid, existing().expiresAt > request.time ? existing().expiresAt : request.time) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'planId', 'status', 'maxBots', 'maxRamMb', 'maxStorageMb',
+            'activatedByCode', 'startsAt', 'expiresAt', 'updatedAt'
+          ]))
+      );
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // ---------------------------------------------------------
+    // /subscription_requests/{requestId}
+    // ---------------------------------------------------------
+    match /subscription_requests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isVerified() && isValidId(requestId) &&
+        isValidSubscriptionRequest(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().adminNote == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId) && isValidSubscriptionRequest(incoming()) && (
+        (isAdmin() &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt']))
+      );
+      allow delete: if isValidId(requestId) && (
+        isAdmin() ||
+        (isVerified() && existing().userId == request.auth.uid && existing().status == 'pending')
+      );
+    }
+
+    // ---------------------------------------------------------
+    // /activation_codes/{codeId}
+    // ---------------------------------------------------------
+    match /activation_codes/{codeId} {
+      // Users can check a single exact code ID; NEVER list all codes.
+      allow get: if isValidId(codeId) && (isVerified() || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(codeId) &&
+        isValidActivationCode(incoming()) &&
+        incoming().code == codeId &&
+        incoming().isUsed == false &&
+        incoming().usedBy == '' &&
+        incoming().usedByEmail == '' &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(codeId) && isValidActivationCode(incoming()) && (
+        (isAdmin() &&
+          incoming().code == existing().code &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['planId', 'durationDays', 'isUsed', 'usedBy', 'usedByEmail', 'note', 'updatedAt'])) ||
+        (isVerified() &&
+          existing().isUsed == false &&
+          incoming().isUsed == true &&
+          incoming().usedBy == request.auth.uid &&
+          incoming().usedByEmail == request.auth.token.email &&
+          incoming().code == existing().code &&
+          incoming().planId == existing().planId &&
+          incoming().durationDays == existing().durationDays &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isUsed', 'usedBy', 'usedByEmail', 'updatedAt']) &&
+          getAfter(/databases/$(database)/documents/subscriptions/$(request.auth.uid)).data.activatedByCode == codeId &&
+          getAfter(/databases/$(database)/documents/subscriptions/$(request.auth.uid)).data.planId == existing().planId &&
+          getAfter(/databases/$(database)/documents/subscriptions/$(request.auth.uid)).data.status == 'active')
+      );
+      allow delete: if isAdmin() && isValidId(codeId);
+    }
+
+    // ---------------------------------------------------------
+    // /bots/{botId} (Strictly Gated by Active Subscription)
+    // ---------------------------------------------------------
+    match /bots/{botId} {
+      allow get: if isValidId(botId) && (isAdmin() || (isVerified() && existing().ownerId == request.auth.uid && hasActiveSubscription()));
+      allow list: if isAdmin() || (isVerified() && resource.data.ownerId == request.auth.uid && hasActiveSubscription());
+      allow create: if isVerified() && isValidId(botId) &&
+        isValidBot(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        hasActiveSubscription();
+      allow update: if isValidId(botId) && isValidBot(incoming()) && (
+        (isAdmin() &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'description', 'runtime', 'template', 'status',
+            'clientId', 'startCommand', 'ramLimitMb', 'cpuLimitPct', 'autoRestart',
+            'guildCount', 'pingMs', 'uptimeSeconds', 'lastStartedAtMs', 'updatedAt'
+          ])) ||
+        (isVerified() &&
+          existing().ownerId == request.auth.uid &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasActiveSubscription() &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'description', 'runtime', 'status',
+            'clientId', 'startCommand', 'ramLimitMb', 'cpuLimitPct', 'autoRestart',
+            'guildCount', 'pingMs', 'uptimeSeconds', 'lastStartedAtMs', 'updatedAt'
+          ]))
+      );
+      allow delete: if isValidId(botId) && (
+        isAdmin() ||
+        (isVerified() && existing().ownerId == request.auth.uid && hasActiveSubscription())
+      );
+
+      // Subcollection: files
+      match /files/{fileId} {
+        allow get: if isValidId(botId) && isValidId(fileId) && canAccessBot(botId);
+        allow list: if isValidId(botId) && canAccessBot(botId);
+        allow create: if isValidId(botId) && isValidId(fileId) &&
+          isValidBotFile(incoming()) &&
+          incoming().updatedAt == request.time &&
+          canAccessBot(botId);
+        allow update: if isValidId(botId) && isValidId(fileId) &&
+          isValidBotFile(incoming()) &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['path', 'language', 'content', 'sizeBytes', 'updatedAt']) &&
+          canAccessBot(botId);
+        allow delete: if isValidId(botId) && isValidId(fileId) && canAccessBot(botId);
+      }
+
+      // Subcollection: envVars
+      match /envVars/{envId} {
+        allow get: if isValidId(botId) && isValidId(envId) && canAccessBot(botId);
+        allow list: if isValidId(botId) && canAccessBot(botId);
+        allow create: if isValidId(botId) && isValidId(envId) &&
+          isValidBotEnvVar(incoming()) &&
+          incoming().updatedAt == request.time &&
+          canAccessBot(botId);
+        allow update: if isValidId(botId) && isValidId(envId) &&
+          isValidBotEnvVar(incoming()) &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['key', 'value', 'isSecret', 'updatedAt']) &&
+          canAccessBot(botId);
+        allow delete: if isValidId(botId) && isValidId(envId) && canAccessBot(botId);
+      }
+
+      // Subcollection: logs
+      match /logs/{logId} {
+        allow get: if isValidId(botId) && isValidId(logId) && canAccessBot(botId);
+        allow list: if isValidId(botId) && canAccessBot(botId);
+        allow create: if isValidId(botId) && isValidId(logId) &&
+          isValidBotLog(incoming()) &&
+          incoming().createdAt == request.time &&
+          canAccessBot(botId);
+        allow update: if false;
+        allow delete: if isValidId(botId) && isValidId(logId) && canAccessBot(botId);
+      }
+    }
+  }
+}

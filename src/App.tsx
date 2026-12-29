@@ -1,0 +1,243 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Ban, LogOut } from 'lucide-react';
+import type { AuthMeResponse, PlanId, PlanSpec } from './types/hosting';
+import { isSubscriptionActive, PLAN_LIST } from './utils/hostingLogic';
+import { fetchAuthMe, fetchDiscordAuthUrl, fetchPublicPlans, logoutDiscord } from './services/apiClient';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { LandingPage } from './components/LandingPage';
+import { SubscriptionGate } from './components/SubscriptionGate';
+import { DashboardShell } from './components/DashboardShell';
+
+function AppContent() {
+  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
+  const [plans, setPlans] = useState<PlanSpec[]>(PLAN_LIST);
+  const [authReady, setAuthReady] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [showApp, setShowApp] = useState(false);
+  const [preferredPlanId, setPreferredPlanId] = useState<PlanId>('pro');
+
+  const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const refreshPlans = useCallback(async () => {
+    try {
+      const res = await fetchPublicPlans();
+      if (Array.isArray(res.plans) && res.plans.length > 0) {
+        setPlans(res.plans);
+      }
+    } catch {
+      // keep existing fallback list
+    }
+  }, []);
+
+  const refreshAuth = useCallback(async (enterIfAuthed = false) => {
+    try {
+      const me = await fetchAuthMe();
+      setAuthMe(me);
+      if (me.authenticated && enterIfAuthed) {
+        setShowApp(true);
+      }
+      if (!me.authenticated) {
+        setShowApp(false);
+      }
+    } catch {
+      setAuthMe(null);
+    } finally {
+      setAuthReady(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuth(false);
+    void refreshPlans();
+  }, [refreshAuth, refreshPlans]);
+
+  // Listen for Discord OAuth popup completion with strict same-origin + popup source check
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (!popupRef.current || event.source !== popupRef.current) return;
+
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        stopPolling();
+        popupRef.current = null;
+        setSigningIn(false);
+        setAuthError(null);
+        void refreshAuth(true);
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        stopPolling();
+        popupRef.current = null;
+        setSigningIn(false);
+        setAuthError(
+          typeof event.data.error === 'string'
+            ? event.data.error
+            : 'تعذر إكمال تسجيل الدخول عبر ديسكورد.',
+        );
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      stopPolling();
+    };
+  }, [refreshAuth, stopPolling]);
+
+  const handleSignIn = async () => {
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      const { url } = await fetchDiscordAuthUrl();
+      const popup = window.open(url, 'discord_oauth_popup', 'width=540,height=720');
+      if (!popup) {
+        setSigningIn(false);
+        setAuthError('يرجى السماح بالنوافذ المنبثقة (Popups) لإكمال تسجيل الدخول عبر ديسكورد.');
+        return;
+      }
+      popupRef.current = popup;
+      stopPolling();
+      pollTimerRef.current = window.setInterval(() => {
+        if (!popup.closed) return;
+        stopPolling();
+        popupRef.current = null;
+        setSigningIn(false);
+        void refreshAuth(true);
+      }, 500);
+    } catch (err) {
+      setSigningIn(false);
+      setAuthError(err instanceof Error ? err.message : 'تعذر بدء تسجيل الدخول عبر ديسكورد.');
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await logoutDiscord();
+    } catch {
+      // ignore network errors on logout
+    }
+    setShowApp(false);
+    await refreshAuth(false);
+  };
+
+  const handleSelectPlanIntent = (planId: PlanId) => {
+    setPreferredPlanId(planId);
+    if (authMe?.authenticated && authMe.user) {
+      setShowApp(true);
+    } else {
+      void handleSignIn();
+    }
+  };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#0A0D12] text-slate-300 flex items-center justify-center">
+        <div className="text-center space-y-3">
+          <div className="w-8 h-8 border-2 border-blue-600 border-t-transparent rounded-full animate-spin mx-auto" />
+          <p className="text-sm text-slate-400">جاري التحقق من الجلسة...</p>
+        </div>
+      </div>
+    );
+  }
+
+  const user = authMe?.authenticated ? authMe.user : null;
+
+  // Banned users are strictly locked out
+  if (user && authMe?.isBanned) {
+    return (
+      <div className="min-h-screen bg-[#0A0D12] text-slate-100 flex items-center justify-center p-5">
+        <div className="max-w-md w-full bg-[#11161F] border border-red-500/35 rounded-xl p-7 text-center space-y-4">
+          <div className="w-12 h-12 rounded-xl bg-red-500/10 border border-red-500/30 text-red-400 flex items-center justify-center mx-auto">
+            <Ban className="w-6 h-6" />
+          </div>
+          <h1 className="text-xl font-bold text-white">تم حظر هذا الحساب</h1>
+          <p className="text-sm text-slate-300 leading-relaxed">
+            تم منع حساب ديسكورد الخاص بك (<span className="font-mono" dir="ltr">@{user.username}</span>) من الوصول إلى <span dir="ltr" className="font-semibold">Q1 Host</span> وإيقاف جميع البوتات المرتبطة به.
+          </p>
+          {authMe.banReason && (
+            <div className="p-3 rounded-lg bg-[#0A0D12] border border-[#1F2735] text-xs text-red-300">
+              السبب: {authMe.banReason}
+            </div>
+          )}
+          <div className="text-xs font-mono text-slate-500" dir="ltr">
+            ID: {user.discordId}
+          </div>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#171E2B] hover:bg-[#1E2738] border border-[#2A3548] text-xs font-medium text-white cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            <span>تسجيل الخروج</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user || !showApp) {
+    return (
+      <LandingPage
+        user={user}
+        plans={plans}
+        authLoading={!authReady}
+        signingIn={signingIn}
+        authError={authError}
+        onSignIn={handleSignIn}
+        onEnterApp={() => setShowApp(true)}
+        onSelectPlanIntent={handleSelectPlanIntent}
+      />
+    );
+  }
+
+  const isAdmin = Boolean(authMe?.isOwner || authMe?.isAdmin);
+  const isOwner = Boolean(authMe?.isOwner);
+  const subscription = authMe?.subscription || null;
+  const hasAccess = isAdmin || isSubscriptionActive(subscription) || Boolean(authMe?.hasSharedBots);
+
+  if (!hasAccess) {
+    return (
+      <SubscriptionGate
+        user={user}
+        plans={plans}
+        subscription={subscription}
+        requests={authMe?.requests || []}
+        preferredPlanId={preferredPlanId}
+        onRefresh={() => refreshAuth(true)}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  return (
+    <DashboardShell
+      user={user}
+      plans={plans}
+      onPlansChanged={setPlans}
+      subscription={subscription}
+      isOwner={isOwner}
+      isAdmin={isAdmin}
+      onRefreshAuth={() => refreshAuth(true)}
+      onSignOut={handleSignOut}
+      onBackHome={() => {
+        setShowApp(false);
+        void refreshPlans();
+      }}
+    />
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AppContent />
+    </ErrorBoundary>
+  );
+}

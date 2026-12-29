@@ -1,0 +1,2089 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import JSZip from 'jszip';
+import {
+  Archive,
+  ArrowLeftRight,
+  Check,
+  Code2,
+  Copy,
+  Database,
+  Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileCode2,
+  FileJson,
+  FilePlus2,
+  FolderPlus,
+  History,
+  KeyRound,
+  Lock,
+  Package,
+  Play,
+  Plus,
+  RotateCw,
+  Search,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
+  Upload,
+  AlertTriangle,
+  X,
+} from 'lucide-react';
+import type {
+  AiDiagnosisResponse,
+  BotCollaboratorDoc,
+  BotCollaboratorPermissions,
+  BotEnvVarDoc,
+  BotFileDoc,
+  BotLogDoc,
+  BotRuntime,
+  DiscordBotDoc,
+  FileLanguage,
+  LogLevel,
+} from '../types/hosting';
+import {
+  detectLanguageFromPath,
+  buildDiscordInviteUrl,
+  formatRamMb,
+  formatUptime,
+  processConsoleCommand,
+  RUNTIME_LABELS,
+  sanitizeIdSegment,
+  validateBotName,
+  validateEnvKey,
+  validateFilePath,
+} from '../utils/hostingLogic';
+import {
+  addRequirement,
+  checkCodeSyntax,
+  CODE_SNIPPETS,
+  parsePackageJsonDeps,
+  parseRequirementsTxt,
+  POPULAR_NODE_PACKAGES,
+  POPULAR_PYTHON_PACKAGES,
+  removePackageJsonDep,
+  removeRequirement,
+  setPackageJsonDep,
+  type CodeDiagnostic,
+} from '../utils/codeTools';
+import {
+  appendBotLogApi,
+  clearBotLogsApi,
+  deleteBotApi,
+  deleteBotEnvApi,
+  deleteBotFileApi,
+  diagnoseBotAiApi,
+  fetchBotWorkspace,
+  saveBotEnvApi,
+  saveBotFileApi,
+  transferBotOwnershipApi,
+  updateBotPowerApi,
+  updateBotSettingsApi,
+} from '../services/apiClient';
+import { isValidDiscordSnowflake } from '../utils/accessControl';
+import { CodeEditor } from './CodeEditor';
+import { BotTeamPanel } from './BotTeamPanel';
+
+const FULL_PERMS: BotCollaboratorPermissions = {
+  canViewConsole: true,
+  canSendCommands: true,
+  canStart: true,
+  canStop: true,
+  canRestart: true,
+  canEditFiles: true,
+  canDeleteFiles: true,
+  canManagePackages: true,
+  canManageDatabase: true,
+  canManageEnv: true,
+  canEditSettings: true,
+};
+
+type IdeTab = 'console' | 'files' | 'database' | 'backups' | 'packages' | 'security' | 'settings';
+
+interface BotDetailConsoleProps {
+  bot: DiscordBotDoc;
+  onBack: () => void;
+  onDeleted: () => void;
+  onTransferred?: (botName: string, targetDiscordId: string) => void;
+  onBotUpdated?: (bot: DiscordBotDoc) => void;
+}
+
+export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotUpdated }: BotDetailConsoleProps) {
+  const [activeTab, setActiveTab] = useState<IdeTab>('files');
+  const [files, setFiles] = useState<BotFileDoc[]>([]);
+  const [envVars, setEnvVars] = useState<BotEnvVarDoc[]>([]);
+  const [logs, setLogs] = useState<BotLogDoc[]>([]);
+  const [busyAction, setBusyAction] = useState(false);
+
+  // Console state
+  const [commandInput, setCommandInput] = useState('');
+  const [logFilter, setLogFilter] = useState<'all' | LogLevel>('all');
+  const consoleEndRef = useRef<HTMLDivElement | null>(null);
+
+  // File manager & editor state
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
+  const [envSelected, setEnvSelected] = useState(false);
+  const [fileDraft, setFileDraft] = useState('');
+  const [dirty, setDirty] = useState(false);
+  const [fileSearch, setFileSearch] = useState('');
+  const [showFileSearch, setShowFileSearch] = useState(false);
+  const [createMode, setCreateMode] = useState<'file' | 'folder' | null>(null);
+  const [createPathInput, setCreatePathInput] = useState('');
+  const [diagnostics, setDiagnostics] = useState<CodeDiagnostic[] | null>(null);
+  const [showSnippets, setShowSnippets] = useState(false);
+  const [editorNotice, setEditorNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Env vars / .env state
+  const [tokenDraft, setTokenDraft] = useState('');
+  const [showToken, setShowToken] = useState(false);
+  const [newEnvKey, setNewEnvKey] = useState('');
+  const [newEnvVal, setNewEnvVal] = useState('');
+  const [newEnvSecret, setNewEnvSecret] = useState(true);
+  const [revealedEnvIds, setRevealedEnvIds] = useState<Record<string, boolean>>({});
+  const [envError, setEnvError] = useState<string | null>(null);
+
+  // Database KV state
+  const [dbKey, setDbKey] = useState('');
+  const [dbValue, setDbValue] = useState('');
+  const [dbNotice, setDbNotice] = useState<string | null>(null);
+
+  // Packages state
+  const [pkgName, setPkgName] = useState('');
+  const [pkgVer, setPkgVer] = useState('');
+  const [pkgNotice, setPkgNotice] = useState<string | null>(null);
+
+  // Settings state
+  const [sName, setSName] = useState(bot.name);
+  const [sDesc, setSDesc] = useState(bot.description);
+  const [sRuntime, setSRuntime] = useState<BotRuntime>(bot.runtime);
+  const [sClientId, setSClientId] = useState(bot.clientId);
+  const [sStartCmd, setSStartCmd] = useState(bot.startCommand);
+  const [sAutoRestart, setSAutoRestart] = useState(bot.autoRestart);
+  const [settingsMsg, setSettingsMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  // Ownership transfer state
+  const [transferId, setTransferId] = useState('');
+  const [confirmTransfer, setConfirmTransfer] = useState(false);
+  const [transferErr, setTransferErr] = useState<string | null>(null);
+
+  // Team & granular permissions state
+  const [collaborators, setCollaborators] = useState<BotCollaboratorDoc[]>([]);
+  const [perms, setPerms] = useState<BotCollaboratorPermissions>(bot.myPermissions || FULL_PERMS);
+  const [isBotOwnerOrAdmin, setIsBotOwnerOrAdmin] = useState(!bot.isShared);
+
+  // AI startup error diagnosis state
+  const [startupWarning, setStartupWarning] = useState<string | null>(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiDiagnosis, setAiDiagnosis] = useState<AiDiagnosisResponse | null>(null);
+  const [aiAppliedMsg, setAiAppliedMsg] = useState<string | null>(null);
+
+  const isPython = bot.runtime === 'python312';
+
+  useEffect(() => {
+    setSName(bot.name);
+    setSDesc(bot.description);
+    setSRuntime(bot.runtime);
+    setSClientId(bot.clientId);
+    setSStartCmd(bot.startCommand);
+    setSAutoRestart(bot.autoRestart);
+  }, [bot.id, bot.name, bot.description, bot.runtime, bot.clientId, bot.startCommand, bot.autoRestart]);
+
+  useEffect(() => {
+    let active = true;
+    const loadWorkspace = async () => {
+      try {
+        const ws = await fetchBotWorkspace(bot.id);
+        if (!active) return;
+        setFiles(ws.files);
+        setSelectedFileId((prev) => {
+          if (prev && ws.files.some((f) => f.id === prev)) return prev;
+          const preferred =
+            ws.files.find((f) => /^(bot|index|main)\.(js|ts|py)$/.test(f.path)) || ws.files[0];
+          if (preferred) {
+            setFileDraft(preferred.content);
+            setDirty(false);
+            return preferred.id;
+          }
+          return null;
+        });
+        setEnvVars(ws.envVars);
+        const tokenVar = ws.envVars.find((v) => v.key === 'DISCORD_TOKEN');
+        setTokenDraft(tokenVar?.value || '');
+        setLogs(ws.logs);
+        setCollaborators(ws.collaborators || []);
+        setPerms(ws.myPermissions || FULL_PERMS);
+        setIsBotOwnerOrAdmin(Boolean(ws.isBotOwnerOrAdmin));
+      } catch (err) {
+        if (active) {
+          setEditorNotice({
+            type: 'err',
+            text: err instanceof Error ? err.message : 'تعذر تحميل ملفات البوت.',
+          });
+        }
+      }
+    };
+    void loadWorkspace();
+    return () => {
+      active = false;
+    };
+  }, [bot.id]);
+
+  useEffect(() => {
+    if (activeTab === 'console') {
+      consoleEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [logs.length, activeTab]);
+
+  const selectedFile = files.find((f) => f.id === selectedFileId) || null;
+  const inviteUrl = buildDiscordInviteUrl(sClientId);
+
+  const filteredFiles = useMemo(() => {
+    const q = fileSearch.trim().toLowerCase();
+    return q ? files.filter((f) => f.path.toLowerCase().includes(q)) : files;
+  }, [files, fileSearch]);
+
+  const dbFile = useMemo(
+    () => files.find((f) => f.path === 'database.json') || null,
+    [files],
+  );
+
+  const dbEntries = useMemo(() => {
+    if (!dbFile) return [] as [string, unknown][];
+    try {
+      const parsed = JSON.parse(dbFile.content) as Record<string, unknown>;
+      return Object.entries(parsed);
+    } catch {
+      return [];
+    }
+  }, [dbFile]);
+
+  const manifestFile = useMemo(
+    () =>
+      files.find((f) => f.path === (isPython ? 'requirements.txt' : 'package.json')) || null,
+    [files, isPython],
+  );
+
+  const installedPackages = useMemo(() => {
+    if (!manifestFile) return [];
+    return isPython
+      ? parseRequirementsTxt(manifestFile.content)
+      : parsePackageJsonDeps(manifestFile.content);
+  }, [manifestFile, isPython]);
+
+  const hasToken = Boolean(envVars.find((v) => v.key === 'DISCORD_TOKEN')?.value.trim());
+
+  const handlePower = async (action: 'start' | 'restart' | 'stop') => {
+    setBusyAction(true);
+    setAiAppliedMsg(null);
+    try {
+      if (action === 'start') {
+        const msg = hasToken
+          ? `[STARTED] ${bot.startCommand} — متصل ببوابة ديسكورد (Ping: 32ms)`
+          : `[WAITING] ${bot.startCommand} — أضف DISCORD_TOKEN في ملف .env لبدء الاتصال بديسكورد.`;
+        const res = await updateBotPowerApi(bot.id, 'online', msg, 'start');
+        setLogs(res.logs);
+        onBotUpdated?.(res.bot);
+        setStartupWarning(res.startupWarning || null);
+      } else if (action === 'restart') {
+        const res = await updateBotPowerApi(
+          bot.id,
+          'online',
+          `[RESTARTED] تم إعادة تشغيل ${bot.name} وإعادة تحميل الملفات.`,
+          'restart',
+        );
+        setLogs(res.logs);
+        onBotUpdated?.(res.bot);
+        setStartupWarning(res.startupWarning || null);
+      } else {
+        const res = await updateBotPowerApi(bot.id, 'offline', '[STOPPED] تم إيقاف اللوحة بأمان (SIGTERM).', 'stop');
+        setLogs(res.logs);
+        onBotUpdated?.(res.bot);
+        setStartupWarning(null);
+      }
+    } catch (err) {
+      setEditorNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'لا تملك صلاحية تنفيذ هذا الإجراء.',
+      });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRunAiDiagnosis = async (note?: string) => {
+    setAiLoading(true);
+    setAiError(null);
+    setAiAppliedMsg(null);
+    setActiveTab('console');
+    try {
+      const res = await diagnoseBotAiApi(bot.id, note || startupWarning || '');
+      setAiDiagnosis(res.diagnosis);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'تعذر تحليل المشكلة بالذكاء الاصطناعي.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleApplyAiFix = async (andRestart: boolean) => {
+    if (!aiDiagnosis || !aiDiagnosis.suggestedFix.hasCodeFix) return;
+    if (!perms.canEditFiles) {
+      setAiError('لا تملك صلاحية تعديل الملفات لتطبيق الحل المقترح.');
+      return;
+    }
+    setBusyAction(true);
+    setAiError(null);
+    try {
+      const targetPath = aiDiagnosis.suggestedFix.targetFilePath;
+      const existing = files.find((f) => f.path === targetPath);
+      const res = await saveBotFileApi(bot.id, {
+        id: existing?.id || sanitizeIdSegment(targetPath),
+        path: targetPath,
+        content: aiDiagnosis.suggestedFix.fixedContent,
+        language: existing?.language || detectLanguageFromPath(targetPath),
+      });
+      setFiles(res.files);
+      if (selectedFileId === (existing?.id || sanitizeIdSegment(targetPath))) {
+        setFileDraft(aiDiagnosis.suggestedFix.fixedContent);
+        setDirty(false);
+      }
+      if (andRestart && (perms.canRestart || perms.canStart)) {
+        const power = await updateBotPowerApi(
+          bot.id,
+          'online',
+          `[AI FIX APPLIED] تم تطبيق حل الذكاء الاصطناعي على ${targetPath} وإعادة تشغيل البوت.`,
+          'restart',
+        );
+        setLogs(power.logs);
+        onBotUpdated?.(power.bot);
+        setStartupWarning(power.startupWarning || null);
+      }
+      setAiAppliedMsg(`تم تطبيق الإصلاح المقترح على ${targetPath}${andRestart ? ' وإعادة تشغيل البوت' : ''}.`);
+      setAiDiagnosis(null);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'تعذر تطبيق الحل المقترح.');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSelectFile = (file: BotFileDoc) => {
+    setEnvSelected(false);
+    setSelectedFileId(file.id);
+    setFileDraft(file.content);
+    setDirty(false);
+    setDiagnostics(null);
+    setEditorNotice(null);
+  };
+
+  const handleSaveFile = async (andRun = false) => {
+    if (envSelected) {
+      const res = await saveBotEnvApi(bot.id, {
+        key: 'DISCORD_TOKEN',
+        value: tokenDraft.trim(),
+        isSecret: true,
+      });
+      setEnvVars(res.envVars);
+      setEditorNotice({ type: 'ok', text: 'تم حفظ التوكن في .env بنجاح.' });
+      if (andRun) {
+        await handlePower('restart');
+        setActiveTab('console');
+      }
+      return;
+    }
+    if (!selectedFile) return;
+    const res = await saveBotFileApi(bot.id, {
+      id: selectedFile.id,
+      path: selectedFile.path,
+      content: fileDraft,
+      language: selectedFile.language,
+    });
+    setFiles(res.files);
+    setDirty(false);
+    setEditorNotice({ type: 'ok', text: `تم حفظ ${selectedFile.path}` });
+    if (andRun) {
+      const power = await updateBotPowerApi(
+        bot.id,
+        'online',
+        `[SAVE & RUN] تم حفظ ${selectedFile.path} وإعادة تشغيل ${bot.startCommand}`,
+      );
+      setLogs(power.logs);
+      onBotUpdated?.(power.bot);
+      setActiveTab('console');
+    }
+  };
+
+  const handleCreateEntry = async (e: FormEvent) => {
+    e.preventDefault();
+    const raw = createPathInput.trim();
+    const targetPath = createMode === 'folder' && raw ? `${raw.replace(/\/+$/, '')}/index.js` : raw;
+    const err = validateFilePath(targetPath);
+    if (err) {
+      setEditorNotice({ type: 'err', text: err });
+      return;
+    }
+    const id = sanitizeIdSegment(targetPath);
+    const lang = detectLanguageFromPath(targetPath);
+    const seed = lang === 'json' ? '{\n  \n}\n' : lang === 'python' ? '# ملف جديد\n' : '// ملف جديد\n';
+    const res = await saveBotFileApi(bot.id, {
+      id,
+      path: targetPath,
+      content: seed,
+      language: lang,
+    });
+    setFiles(res.files);
+    setCreateMode(null);
+    setCreatePathInput('');
+    setEnvSelected(false);
+    setSelectedFileId(id);
+    setFileDraft(seed);
+    setDirty(false);
+    setEditorNotice({ type: 'ok', text: `تم إنشاء ${targetPath}` });
+  };
+
+  const handleUploadFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    let count = 0;
+    let latestFiles = files;
+    for (const f of Array.from(fileList)) {
+      if (f.size > 60000) continue;
+      const text = await f.text();
+      const id = sanitizeIdSegment(f.name);
+      const res = await saveBotFileApi(bot.id, {
+        id,
+        path: f.name,
+        content: text,
+        language: detectLanguageFromPath(f.name),
+      });
+      latestFiles = res.files;
+      count += 1;
+    }
+    setFiles(latestFiles);
+    e.target.value = '';
+    setEditorNotice({
+      type: count > 0 ? 'ok' : 'err',
+      text: count > 0 ? `تم رفع ${count} ملف إلى اللوحة.` : 'الملفات المختارة أكبر من الحد المسموح (60KB).',
+    });
+  };
+
+  const handleImportZip = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const zip = await JSZip.loadAsync(file);
+      let imported = 0;
+      let latestFiles = files;
+      const entries = Object.values(zip.files).filter(
+        (z) => !z.dir && !z.name.includes('node_modules/') && !z.name.includes('.git/') && !z.name.startsWith('__MACOSX'),
+      );
+      for (const entry of entries.slice(0, 25)) {
+        const text = await entry.async('string');
+        if (text.length > 60000) continue;
+        const cleanPath = entry.name.replace(/^\/+/, '').slice(0, 120);
+        if (!cleanPath || validateFilePath(cleanPath)) continue;
+        const res = await saveBotFileApi(bot.id, {
+          id: sanitizeIdSegment(cleanPath),
+          path: cleanPath,
+          content: text,
+          language: detectLanguageFromPath(cleanPath),
+        });
+        latestFiles = res.files;
+        imported += 1;
+      }
+      setFiles(latestFiles);
+      setEditorNotice({
+        type: 'ok',
+        text: `تم استيراد ${imported} ملف من الأرشيف بنجاح.`,
+      });
+    } catch {
+      setEditorNotice({ type: 'err', text: 'تعذر قراءة ملف ZIP. تأكد أنه أرشيف صالح.' });
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleExportZip = async () => {
+    const zip = new JSZip();
+    for (const f of files) {
+      zip.file(f.path, f.content);
+    }
+    const blob = await zip.generateAsync({ type: 'blob' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${bot.name.replace(/\s+/g, '-')}-backup.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setEditorNotice({ type: 'ok', text: 'تم تحميل نسخة ZIP الاحتياطية لجميع ملفات البوت.' });
+  };
+
+  const handleRunDiagnostics = () => {
+    if (!selectedFile) return;
+    setDiagnostics(checkCodeSyntax(fileDraft, selectedFile.language, selectedFile.path));
+  };
+
+  const handleInsertSnippet = (code: string) => {
+    setFileDraft((prev) => `${prev}\n${code}`);
+    setDirty(true);
+    setShowSnippets(false);
+    setEditorNotice({ type: 'ok', text: 'تم إدراج المقتطف داخل المحرر. لا تنسَ الضغط على حفظ.' });
+  };
+
+  const handleDeleteFile = async (file: BotFileDoc) => {
+    const res = await deleteBotFileApi(bot.id, file.id);
+    setFiles(res.files);
+    if (selectedFileId === file.id) {
+      const next = res.files[0] || null;
+      setSelectedFileId(next?.id || null);
+      setFileDraft(next?.content || '');
+      setDirty(false);
+    }
+  };
+
+  const handleCommandSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const raw = commandInput.trim();
+    if (!raw) return;
+    setCommandInput('');
+    const result = processConsoleCommand(raw, bot);
+    if (result.shouldClear) {
+      await clearBotLogsApi(bot.id);
+      const added = await appendBotLogApi(bot.id, 'system', result.reply);
+      setLogs(added.logs);
+      return;
+    }
+    await appendBotLogApi(bot.id, 'cmd', `> ${raw}`);
+    if (result.nextStatus) {
+      const power = await updateBotPowerApi(bot.id, result.nextStatus, result.reply);
+      setLogs(power.logs);
+      onBotUpdated?.(power.bot);
+    } else {
+      const added = await appendBotLogApi(bot.id, result.level, result.reply);
+      setLogs(added.logs);
+    }
+  };
+
+  const handleAddEnv = async (e: FormEvent) => {
+    e.preventDefault();
+    setEnvError(null);
+    const keyUpper = newEnvKey.trim().toUpperCase();
+    const err = validateEnvKey(keyUpper);
+    if (err) {
+      setEnvError(err);
+      return;
+    }
+    const res = await saveBotEnvApi(bot.id, { key: keyUpper, value: newEnvVal, isSecret: newEnvSecret });
+    setEnvVars(res.envVars);
+    setNewEnvKey('');
+    setNewEnvVal('');
+  };
+
+  const handleSaveDbEntry = async (e: FormEvent) => {
+    e.preventDefault();
+    setDbNotice(null);
+    if (!dbKey.trim()) return;
+    let parsed: Record<string, unknown> = {};
+    if (dbFile) {
+      try {
+        parsed = JSON.parse(dbFile.content) as Record<string, unknown>;
+      } catch {
+        parsed = {};
+      }
+    }
+    let finalVal: unknown = dbValue;
+    try {
+      finalVal = JSON.parse(dbValue);
+    } catch {
+      finalVal = dbValue;
+    }
+    parsed[dbKey.trim()] = finalVal;
+    const nextContent = JSON.stringify(parsed, null, 2);
+    const res = await saveBotFileApi(bot.id, {
+      id: dbFile?.id || 'database_json',
+      path: 'database.json',
+      content: nextContent,
+      language: 'json',
+    });
+    setFiles(res.files);
+    setDbKey('');
+    setDbValue('');
+    setDbNotice('تم حفظ السجل في database.json.');
+  };
+
+  const handleDeleteDbKey = async (key: string) => {
+    if (!dbFile) return;
+    try {
+      const parsed = JSON.parse(dbFile.content) as Record<string, unknown>;
+      delete parsed[key];
+      const res = await saveBotFileApi(bot.id, {
+        id: dbFile.id,
+        path: 'database.json',
+        content: JSON.stringify(parsed, null, 2),
+        language: 'json',
+      });
+      setFiles(res.files);
+    } catch {
+      // ignore invalid JSON
+    }
+  };
+
+  const handleAddPackage = async (name: string, version: string) => {
+    const clean = name.trim();
+    if (!clean) return;
+    const targetPath = isPython ? 'requirements.txt' : 'package.json';
+    const targetId = isPython ? 'requirements_txt' : 'package_json';
+    const current = manifestFile?.content || (isPython ? '' : '{"dependencies":{}}');
+    const next = isPython
+      ? addRequirement(current, clean, version)
+      : setPackageJsonDep(current, clean, version || 'latest');
+    const res = await saveBotFileApi(bot.id, {
+      id: targetId,
+      path: targetPath,
+      content: next,
+      language: isPython ? 'text' : 'json',
+    });
+    setFiles(res.files);
+    const added = await appendBotLogApi(
+      bot.id,
+      'system',
+      `[PKG] تم إضافة الحزمة ${clean} ${version} إلى ${targetPath}`,
+    );
+    setLogs(added.logs);
+    setPkgName('');
+    setPkgVer('');
+    setPkgNotice(`تمت إضافة الحزمة ${clean} وتحديث ${targetPath}.`);
+  };
+
+  const handleRemovePackage = async (name: string) => {
+    if (!manifestFile) return;
+    const next = isPython
+      ? removeRequirement(manifestFile.content, name)
+      : removePackageJsonDep(manifestFile.content, name);
+    const res = await saveBotFileApi(bot.id, {
+      id: manifestFile.id,
+      path: manifestFile.path,
+      content: next,
+      language: manifestFile.language,
+    });
+    setFiles(res.files);
+    setPkgNotice(`تمت إزالة الحزمة ${name}.`);
+  };
+
+  const handleSaveSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    setSettingsMsg(null);
+    const nameErr = validateBotName(sName);
+    if (nameErr) {
+      setSettingsMsg({ type: 'err', text: nameErr });
+      return;
+    }
+    const res = await updateBotSettingsApi(bot.id, {
+      name: sName,
+      description: sDesc,
+      runtime: sRuntime,
+      clientId: sClientId,
+      startCommand: sStartCmd,
+      autoRestart: sAutoRestart,
+    });
+    onBotUpdated?.(res.bot);
+    setSettingsMsg({ type: 'ok', text: 'تم حفظ إعدادات اللوحة بنجاح.' });
+  };
+
+  const handleCopy = async (id: string, val: string) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1500);
+    } catch {
+      // clipboard unavailable
+    }
+  };
+
+  const getFileBadge = (path: string) => {
+    const lower = path.toLowerCase();
+    if (lower.endsWith('.json')) return <FileJson className="w-3.5 h-3.5 text-amber-400 shrink-0" />;
+    if (lower.endsWith('.py')) return <FileCode2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+    if (lower.endsWith('.ts') || lower.endsWith('.js')) return <FileCode2 className="w-3.5 h-3.5 text-blue-400 shrink-0" />;
+    return <FileCode2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />;
+  };
+
+  const visibleLogs = logFilter === 'all' ? logs : logs.filter((l) => l.level === logFilter);
+
+  const tabs: { id: IdeTab; label: string; icon: typeof Terminal }[] = [
+    { id: 'console', label: 'الكونسول والمراقبة', icon: Terminal },
+    { id: 'files', label: 'مدير الملفات والمحرر', icon: FileCode2 },
+    { id: 'database', label: 'قاعدة البيانات', icon: Database },
+    { id: 'backups', label: 'النسخ والتراجع', icon: History },
+    { id: 'packages', label: isPython ? 'حزم Python' : 'حزم Node.js', icon: Package },
+    { id: 'security', label: 'الأتمتة والأمان', icon: ShieldCheck },
+    { id: 'settings', label: 'الإعدادات والفريق', icon: Settings },
+  ];
+
+  return (
+    <div className="flex flex-col -m-5 lg:-m-8">
+      {/* Top Workspace Header matching reference Screenshot 1 */}
+      <div className="bg-[#0E121A] border-b border-[#1D2433] px-4 lg:px-6 h-14 flex items-center justify-between gap-4">
+        <div className="flex items-center gap-2 text-xs sm:text-sm min-w-0">
+          <button
+            type="button"
+            onClick={onBack}
+            className="text-slate-400 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            اللوحات
+          </button>
+          <span className="text-slate-600">/</span>
+          <span className="font-semibold text-white truncate">{bot.name}</span>
+          <span className="hidden sm:inline text-slate-600">·</span>
+          <span className="hidden sm:inline text-xs font-mono text-slate-400" dir="ltr">
+            {isPython ? 'Python' : bot.runtime === 'bun1' ? 'Bun' : 'Node.js'}
+          </span>
+          <span className="hidden sm:inline text-slate-600">·</span>
+          <span
+            className={`text-xs font-medium whitespace-nowrap shrink-0 ${
+              bot.status === 'online'
+                ? 'text-emerald-400'
+                : bot.status === 'error'
+                  ? 'text-red-400'
+                  : 'text-slate-400'
+            }`}
+          >
+            {bot.status === 'online' ? 'يعمل الآن' : bot.status === 'error' ? 'خطأ' : 'متوقف'}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={busyAction || bot.status === 'online' || !perms.canStart}
+            title={!perms.canStart ? 'لا تملك صلاحية تشغيل البوت' : 'تشغيل البوت'}
+            onClick={() => handlePower('start')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>تشغيل</span>
+          </button>
+          <button
+            type="button"
+            disabled={busyAction || !perms.canRestart}
+            title={!perms.canRestart ? 'لا تملك صلاحية إعادة التشغيل' : 'إعادة تشغيل البوت'}
+            onClick={() => handlePower('restart')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#181E2B] hover:bg-[#222B3C] border border-[#2A3447] disabled:opacity-40 disabled:cursor-not-allowed text-slate-100 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">إعادة تشغيل</span>
+          </button>
+          <button
+            type="button"
+            disabled={busyAction || bot.status === 'offline' || !perms.canStop}
+            title={!perms.canStop ? 'لا تملك صلاحية إيقاف البوت' : 'إيقاف البوت'}
+            onClick={() => handlePower('stop')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2B141A] hover:bg-[#3A1B23] border border-red-500/40 disabled:opacity-40 disabled:cursor-not-allowed text-red-300 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Square className="w-3 h-3" />
+            <span>إيقاف</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Horizontal Underline Sub-Navigation matching reference Screenshot 1 */}
+      <div className="bg-[#0B0E14] border-b border-[#1D2433] px-3 lg:px-6 overflow-x-auto">
+        <div className="flex items-center gap-1 min-w-max">
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`relative inline-flex items-center gap-2 px-4 py-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{tab.label}</span>
+                {active && (
+                  <span className="absolute inset-x-2 bottom-0 h-[2px] bg-blue-500 rounded-t" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Main Tab Body */}
+      <div className="p-4 lg:p-6 space-y-4">
+        {/* Global Startup Warning Banner with one-click AI Fix */}
+        {(startupWarning || bot.status === 'error') && (
+          <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-amber-200">
+                  تم اكتشاف مشكلة أثناء تشغيل البوت
+                </p>
+                <p className="text-xs text-amber-100/80 mt-0.5">
+                  {startupWarning || 'تحقق من سجل الكونسول أو اطلب تشخيص الذكاء الاصطناعي لاقتراح حل.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={aiLoading}
+              onClick={() => void handleRunAiDiagnosis()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium shrink-0 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{aiLoading ? 'جاري التحليل...' : 'تحليل المشكلة واقتراح حل'}</span>
+            </button>
+          </div>
+        )}
+        {/* ================= TAB: FILE MANAGER & IDE EDITOR ================= */}
+        {activeTab === 'files' && (
+          <div className="space-y-3">
+            {/* Hidden file inputs */}
+            <input
+              ref={uploadInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={handleUploadFiles}
+            />
+            <input
+              ref={zipInputRef}
+              type="file"
+              accept=".zip"
+              className="hidden"
+              onChange={handleImportZip}
+            />
+
+            {/* IDE Toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-[#11151E] border border-[#1E2534] rounded-xl p-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!perms.canEditFiles}
+                  onClick={() => {
+                    setCreateMode(createMode === 'file' ? null : 'file');
+                    setCreatePathInput('');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer"
+                >
+                  <FilePlus2 className="w-3.5 h-3.5" />
+                  <span>ملف</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!perms.canEditFiles}
+                  onClick={() => {
+                    setCreateMode(createMode === 'folder' ? null : 'folder');
+                    setCreatePathInput('');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] disabled:opacity-40 disabled:cursor-not-allowed text-xs text-amber-300 cursor-pointer"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" />
+                  <span>مجلد</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!perms.canEditFiles}
+                  onClick={() => uploadInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>رفع ملفات</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!perms.canEditFiles}
+                  onClick={() => zipInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] disabled:opacity-40 disabled:cursor-not-allowed text-xs text-purple-300 cursor-pointer"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  <span>استيراد ZIP</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportZip}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] text-xs text-slate-300 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>تحميل ZIP</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRunDiagnostics}
+                  disabled={!selectedFile || envSelected}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] disabled:opacity-45 text-xs text-emerald-300 cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>فحص الكود</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSnippets((v) => !v)}
+                  disabled={!selectedFile || envSelected}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] disabled:opacity-45 text-xs text-slate-200 cursor-pointer"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  <span>مقتطفات</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="بحث في الملفات"
+                  onClick={() => setShowFileSearch((v) => !v)}
+                  className="p-1.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] text-slate-300 cursor-pointer"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="نسخ محتوى الملف"
+                  onClick={() => handleCopy('file', envSelected ? tokenDraft : fileDraft)}
+                  className="p-1.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] text-slate-300 cursor-pointer"
+                >
+                  {copiedId === 'file' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  disabled={!perms.canEditFiles}
+                  onClick={() => handleSaveFile(false)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium cursor-pointer"
+                >
+                  <span>حفظ</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!perms.canEditFiles || (!perms.canRestart && !perms.canStart)}
+                  onClick={() => handleSaveFile(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>حفظ وتشغيل</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Inline Create File/Folder bar */}
+            {createMode && (
+              <form
+                onSubmit={handleCreateEntry}
+                className="flex flex-wrap items-center gap-2 bg-[#11151E] border border-blue-500/40 rounded-lg p-3"
+              >
+                <span className="text-xs text-slate-300">
+                  {createMode === 'folder' ? 'اسم المجلد الجديد:' : 'مسار الملف الجديد:'}
+                </span>
+                <input
+                  type="text"
+                  dir="ltr"
+                  autoFocus
+                  value={createPathInput}
+                  onChange={(e) => setCreatePathInput(e.target.value)}
+                  placeholder={createMode === 'folder' ? 'commands' : 'commands/ban.js'}
+                  className="flex-1 min-w-[200px] px-3 py-1.5 rounded bg-[#070A0F] border border-[#283246] text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+                />
+                <button type="submit" className="px-3.5 py-1.5 rounded bg-blue-600 text-white text-xs font-medium cursor-pointer">
+                  إنشاء
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCreateMode(null)}
+                  className="px-3 py-1.5 rounded text-slate-400 hover:text-white text-xs cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </form>
+            )}
+
+            {/* Notices & Diagnostics */}
+            {editorNotice && (
+              <div
+                className={`px-3.5 py-2 rounded-lg text-xs border flex items-center justify-between ${
+                  editorNotice.type === 'ok'
+                    ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                    : 'bg-red-500/10 border-red-500/25 text-red-300'
+                }`}
+              >
+                <span>{editorNotice.text}</span>
+                <button type="button" onClick={() => setEditorNotice(null)} className="cursor-pointer">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {diagnostics && (
+              <div className="bg-[#11151E] border border-[#1E2534] rounded-lg p-3 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-white">نتائج فحص الكود</span>
+                  <button type="button" onClick={() => setDiagnostics(null)} className="text-slate-400 hover:text-white cursor-pointer">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {diagnostics.map((d, i) => (
+                  <p
+                    key={i}
+                    className={`text-xs ${
+                      d.level === 'error'
+                        ? 'text-red-400'
+                        : d.level === 'warn'
+                          ? 'text-amber-300'
+                          : 'text-emerald-400'
+                    }`}
+                  >
+                    • {d.message}
+                  </p>
+                ))}
+              </div>
+            )}
+
+            {/* Snippets Drawer */}
+            {showSnippets && (
+              <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-white">مقتطفات جاهزة لبوتات ديسكورد</h3>
+                  <button type="button" onClick={() => setShowSnippets(false)} className="text-slate-400 hover:text-white cursor-pointer">
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  {CODE_SNIPPETS.filter((s) => (isPython ? s.runtime === 'python' : s.runtime === 'node')).map((sn) => (
+                    <button
+                      key={sn.id}
+                      type="button"
+                      onClick={() => handleInsertSnippet(sn.code)}
+                      className="text-right p-3 rounded-lg bg-[#0A0E16] border border-[#1E2534] hover:border-blue-500/50 transition-colors cursor-pointer"
+                    >
+                      <p className="text-xs font-semibold text-white mb-1">{sn.titleAr}</p>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">{sn.descAr}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Split IDE: File Explorer (right) + Syntax Editor (left) */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 border border-[#1E2534] rounded-xl overflow-hidden bg-[#0B0E14]">
+              {/* File Tree Explorer */}
+              <aside className="lg:col-span-3 border-b lg:border-b-0 lg:border-l border-[#1E2534] bg-[#0D1119] flex flex-col">
+                {showFileSearch && (
+                  <div className="p-2.5 border-b border-[#1E2534]">
+                    <input
+                      type="search"
+                      dir="ltr"
+                      value={fileSearch}
+                      onChange={(e) => setFileSearch(e.target.value)}
+                      placeholder="Filter files..."
+                      className="w-full px-2.5 py-1.5 rounded bg-[#070A0F] border border-[#283246] text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                )}
+
+                <div className="p-2 space-y-0.5 max-h-[540px] overflow-y-auto">
+                  {/* Pinned .env entry */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEnvSelected(true);
+                      setDiagnostics(null);
+                      setEditorNotice(null);
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-mono transition-colors cursor-pointer ${
+                      envSelected
+                        ? 'bg-[#192338] text-white'
+                        : 'text-slate-300 hover:bg-[#141A26]'
+                    }`}
+                  >
+                    <span className="truncate flex items-center gap-2" dir="ltr">
+                      <Lock className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                      <span>.env</span>
+                    </span>
+                    <span className={`text-[10px] font-sans ${hasToken ? 'text-emerald-400' : 'text-amber-400'}`}>
+                      {hasToken ? 'مضاف' : 'فارغ'}
+                    </span>
+                  </button>
+
+                  {filteredFiles.map((file) => {
+                    const active = !envSelected && file.id === selectedFileId;
+                    return (
+                      <div
+                        key={file.id}
+                        className={`group flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs transition-colors ${
+                          active ? 'bg-[#192338] text-white' : 'text-slate-300 hover:bg-[#141A26]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleSelectFile(file)}
+                          className="flex-1 flex items-center gap-2 min-w-0 font-mono text-left cursor-pointer"
+                          dir="ltr"
+                        >
+                          {getFileBadge(file.path)}
+                          <span className="truncate">{file.path}</span>
+                        </button>
+                        {perms.canDeleteFiles && (
+                          <button
+                            type="button"
+                            aria-label={`حذف ${file.path}`}
+                            onClick={() => handleDeleteFile(file)}
+                            className="opacity-60 lg:opacity-0 lg:group-hover:opacity-100 p-0.5 text-slate-500 hover:text-red-400 transition-opacity cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </aside>
+
+              {/* Editor Pane */}
+              <div className="lg:col-span-9 flex flex-col min-w-0">
+                {/* Active File Tab Bar */}
+                <div className="h-10 bg-[#0A0D14] border-b border-[#1E2534] flex items-center px-3 justify-between">
+                  <div className="flex items-center gap-2 bg-[#131926] border-t-2 border-blue-500 px-3 h-full text-xs font-mono text-white" dir="ltr">
+                    {envSelected ? (
+                      <>
+                        <Lock className="w-3.5 h-3.5 text-rose-400" />
+                        <span>.env</span>
+                      </>
+                    ) : (
+                      <>
+                        {selectedFile && getFileBadge(selectedFile.path)}
+                        <span>{selectedFile?.path || 'لا يوجد ملف مفتوح'}</span>
+                        {dirty && <span className="text-amber-400">*</span>}
+                      </>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-500 font-mono" dir="ltr">
+                    {envSelected ? 'SECRETS' : selectedFile?.language.toUpperCase() || ''}
+                  </span>
+                </div>
+
+                {envSelected ? (
+                  !perms.canManageEnv ? (
+                    <div className="p-8 bg-[#070A0F] flex-1 min-h-[440px] flex items-center justify-center">
+                      <div className="text-center space-y-2 max-w-sm">
+                        <Lock className="w-8 h-8 text-amber-400 mx-auto" />
+                        <h3 className="text-sm font-bold text-white">صلاحية التوكن ومتغيرات البيئة مقيدة</h3>
+                        <p className="text-xs text-slate-400 leading-relaxed">
+                          لم يمنحك مالك البوت صلاحية عرض أو تعديل ملف <span className="font-mono">.env</span> والتوكنات السرية.
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                  <div className="p-6 lg:p-8 bg-[#070A0F] flex-1 min-h-[440px] space-y-6">
+                    <div>
+                      <h2 className="text-base font-bold text-white mb-1">إعداد توكن بوت ديسكورد (.env)</h2>
+                      <p className="text-xs text-slate-400 leading-relaxed">
+                        الصق قيمة <span className="font-mono text-slate-200">DISCORD_TOKEN</span> من Discord Developer Portal هنا. يتم عزل التوكن داخل حسابك وحجبه عن الآخرين.
+                      </p>
+                    </div>
+
+                    <div className="max-w-xl space-y-3">
+                      <label htmlFor="quick-token" className="block text-xs font-mono text-amber-300" dir="ltr">
+                        DISCORD_TOKEN=
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id="quick-token"
+                          type={showToken ? 'text' : 'password'}
+                          dir="ltr"
+                          value={tokenDraft}
+                          onChange={(e) => setTokenDraft(e.target.value)}
+                          placeholder="MTIxNDk...ضع التوكن هنا..."
+                          className="flex-1 px-3.5 py-2.5 rounded-lg bg-[#0D1119] border border-[#283246] focus:border-blue-500 focus:outline-none text-xs font-mono text-white"
+                        />
+                        <button
+                          type="button"
+                          aria-label={showToken ? 'إخفاء التوكن' : 'إظهار التوكن'}
+                          onClick={() => setShowToken((v) => !v)}
+                          className="p-2.5 rounded-lg bg-[#141A26] border border-[#283246] text-slate-300 hover:text-white cursor-pointer"
+                        >
+                          {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => handleSaveFile(false)}
+                          className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+                        >
+                          حفظ التوكن
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSaveFile(true)}
+                          className="px-4 py-2 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-medium cursor-pointer"
+                        >
+                          حفظ وتشغيل البوت
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('security')}
+                          className="px-3 py-2 text-xs text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          إدارة باقي المتغيرات
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="pt-4 border-t border-[#1E2534] max-w-xl">
+                      <p className="text-xs font-medium text-slate-300 mb-2">المتغيرات الحالية ({envVars.length}):</p>
+                      <div className="space-y-1.5 font-mono text-xs" dir="ltr">
+                        {envVars.map((v) => (
+                          <div key={v.id} className="flex items-center justify-between py-1.5 px-3 rounded bg-[#0D1119] border border-[#1E2534]">
+                            <span className="text-amber-300">{v.key}</span>
+                            <span className="text-slate-400">
+                              {v.value ? (v.isSecret ? '••••••••••••' : v.value) : '(empty)'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                  )
+                ) : selectedFile ? (
+                  <CodeEditor
+                    value={fileDraft}
+                    language={selectedFile.language}
+                    onChange={(next) => {
+                      setFileDraft(next);
+                      setDirty(true);
+                    }}
+                    onSaveShortcut={() => void handleSaveFile(false)}
+                  />
+                ) : (
+                  <div className="min-h-[440px] flex items-center justify-center text-xs text-slate-500">
+                    اختر ملفاً من القائمة أو ارفع ملفات بوتك للبدء.
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB: CONSOLE & MONITORING ================= */}
+        {activeTab === 'console' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 lg:grid-cols-4 border border-[#1E2534] rounded-xl bg-[#11151E] divide-x divide-x-reverse divide-[#1E2534]">
+              <div className="p-4">
+                <p className="text-xs text-slate-400 mb-1">الذاكرة المخصصة</p>
+                <p className="text-lg font-bold text-white font-mono tabular-nums" dir="ltr">
+                  {formatRamMb(bot.ramLimitMb)}
+                </p>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-400 mb-1">زمن الاستجابة</p>
+                <p className="text-lg font-bold text-emerald-400 font-mono tabular-nums" dir="ltr">
+                  {bot.pingMs > 0 ? `${bot.pingMs} ms` : '—'}
+                </p>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-400 mb-1">مدة التشغيل</p>
+                <p className="text-lg font-bold text-white font-mono tabular-nums">
+                  {formatUptime(bot.uptimeSeconds)}
+                </p>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-400 mb-1">حالة التوكن (.env)</p>
+                <p className={`text-sm font-semibold ${hasToken ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  {hasToken ? 'جاهز ومضاف' : 'غير مضاف بعد'}
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-[#11151E] border border-[#1E2534] rounded-xl overflow-hidden flex flex-col">
+              <div className="px-4 py-2.5 border-b border-[#1E2534] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1">
+                  {(['all', 'info', 'warn', 'error', 'system'] as const).map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      onClick={() => setLogFilter(lvl)}
+                      className={`px-2.5 py-1 rounded text-xs font-mono cursor-pointer ${
+                        logFilter === lvl ? 'bg-[#1F293B] text-white' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {lvl === 'all' ? 'الكل' : lvl.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-3 text-xs text-slate-500">
+                  <button
+                    type="button"
+                    disabled={aiLoading}
+                    onClick={() => void handleRunAiDiagnosis()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 font-medium cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>{aiLoading ? 'جاري التحليل...' : 'تشخيص بالذكاء الاصطناعي'}</span>
+                  </button>
+                  {perms.canSendCommands && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await clearBotLogsApi(bot.id);
+                        setLogs([]);
+                      }}
+                      className="text-slate-400 hover:text-red-400 cursor-pointer"
+                    >
+                      مسح السجل
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* AI Diagnosis Proposal Panel (Accept / Reject) */}
+              {(aiLoading || aiError || aiAppliedMsg || aiDiagnosis) && (
+                <div className="border-b border-[#1E2534] bg-[#0C1220] p-4 space-y-3">
+                  {aiLoading && (
+                    <p className="text-xs text-blue-300 flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 animate-pulse" />
+                      <span>يقوم الذكاء الاصطناعي الآن بفحص السجلات وملفات البوت لاقتراح أفضل حل...</span>
+                    </p>
+                  )}
+                  {aiError && (
+                    <div className="flex items-center justify-between gap-2 text-xs text-red-300 bg-red-500/10 border border-red-500/25 rounded-lg px-3 py-2">
+                      <span>{aiError}</span>
+                      <button type="button" onClick={() => setAiError(null)} className="cursor-pointer">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                  {aiAppliedMsg && (
+                    <div className="flex items-center justify-between gap-2 text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-3 py-2">
+                      <span>{aiAppliedMsg}</span>
+                      <button type="button" onClick={() => setAiAppliedMsg(null)} className="cursor-pointer">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                  {aiDiagnosis && (
+                    <div className="space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                            <Sparkles className="w-4 h-4 text-blue-400" />
+                            <span>الحل المقترح من الذكاء الاصطناعي</span>
+                          </h3>
+                          <p className="text-xs text-slate-200 mt-1">{aiDiagnosis.summary}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setAiDiagnosis(null)}
+                          className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="bg-[#070A0F] border border-[#1E2534] rounded-lg p-3 space-y-2 text-xs">
+                        <p className="text-slate-300">
+                          <span className="text-slate-500">السبب الجذري: </span>
+                          {aiDiagnosis.rootCause}
+                        </p>
+                        {aiDiagnosis.steps.length > 0 && (
+                          <ol className="list-decimal list-inside space-y-1 text-slate-300 pt-1">
+                            {aiDiagnosis.steps.map((s, idx) => (
+                              <li key={idx}>{s}</li>
+                            ))}
+                          </ol>
+                        )}
+                      </div>
+
+                      {aiDiagnosis.suggestedFix.hasCodeFix && (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-blue-300 font-medium">
+                              معاينة الكود المقترح لملف{' '}
+                              <span className="font-mono" dir="ltr">
+                                {aiDiagnosis.suggestedFix.targetFilePath}
+                              </span>
+                            </span>
+                          </div>
+                          {aiDiagnosis.suggestedFix.explanation && (
+                            <p className="text-[11px] text-slate-400">
+                              {aiDiagnosis.suggestedFix.explanation}
+                            </p>
+                          )}
+                          <pre
+                            dir="ltr"
+                            className="bg-[#070A0F] border border-blue-500/30 rounded-lg p-3 text-[11px] font-mono text-emerald-200 max-h-56 overflow-auto text-left whitespace-pre-wrap"
+                          >
+                            {aiDiagnosis.suggestedFix.fixedContent}
+                          </pre>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setAiDiagnosis(null)}
+                          className="px-4 py-2 rounded-lg border border-[#283246] text-slate-300 hover:text-white text-xs cursor-pointer"
+                        >
+                          رفض الحل
+                        </button>
+                        {aiDiagnosis.suggestedFix.hasCodeFix && perms.canEditFiles && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busyAction}
+                              onClick={() => void handleApplyAiFix(false)}
+                              className="px-4 py-2 rounded-lg bg-blue-600/25 hover:bg-blue-600/35 border border-blue-500/40 text-blue-200 text-xs font-medium cursor-pointer"
+                            >
+                              تطبيق الكود فقط
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyAction}
+                              onClick={() => void handleApplyAiFix(true)}
+                              className="px-4 py-2 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-medium cursor-pointer"
+                            >
+                              تطبيق الحل وإعادة التشغيل
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div
+                dir="ltr"
+                className="bg-[#070A0F] p-4 h-[400px] overflow-y-auto font-mono text-xs leading-6 space-y-1 text-left"
+              >
+                {visibleLogs.length === 0 ? (
+                  <p className="text-slate-500 py-8 text-center">No logs recorded yet.</p>
+                ) : (
+                  visibleLogs.map((entry) => {
+                    const timeStr = new Date(entry.timestampMs).toLocaleTimeString('en-GB', { hour12: false });
+                    const color =
+                      entry.level === 'error'
+                        ? 'text-red-400'
+                        : entry.level === 'warn'
+                          ? 'text-amber-400'
+                          : entry.level === 'cmd'
+                            ? 'text-blue-400'
+                            : entry.level === 'system'
+                              ? 'text-emerald-400'
+                              : 'text-slate-300';
+                    return (
+                      <div key={entry.id} className="flex items-start gap-2.5 break-all">
+                        <span className="text-slate-600 shrink-0 tabular-nums">{timeStr}</span>
+                        <span className={`uppercase w-14 shrink-0 ${color}`}>[{entry.level}]</span>
+                        <span className="text-slate-200">{entry.message}</span>
+                      </div>
+                    );
+                  })
+                )}
+                <div ref={consoleEndRef} />
+              </div>
+
+              <form
+                onSubmit={handleCommandSubmit}
+                className="p-3 border-t border-[#1E2534] bg-[#0B0F17] flex items-center gap-2"
+                dir="ltr"
+              >
+                <span className="text-blue-400 font-mono text-xs px-2">$</span>
+                <input
+                  type="text"
+                  disabled={!perms.canSendCommands}
+                  value={commandInput}
+                  onChange={(e) => setCommandInput(e.target.value)}
+                  placeholder={
+                    perms.canSendCommands
+                      ? 'help · status · ping · start · restart · stop · clear'
+                      : 'Read-only console (no command permission)'
+                  }
+                  className="flex-1 bg-transparent text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none py-1.5 disabled:opacity-50"
+                />
+                <button
+                  type="submit"
+                  disabled={!perms.canSendCommands}
+                  className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium cursor-pointer"
+                >
+                  إرسال
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB: DATABASE (database.json KV Store) ================= */}
+        {activeTab === 'database' && (
+          <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-5">
+            <div>
+              <h2 className="text-base font-bold text-white mb-1">قاعدة بيانات البوت (database.json)</h2>
+              <p className="text-xs text-slate-400">
+                أضف وعدّل السجلات مباشرة، وسيتم حفظها في ملف <span className="font-mono text-slate-200">database.json</span> داخل مجلد البوت.
+              </p>
+            </div>
+
+            <form onSubmit={handleSaveDbEntry} className="grid grid-cols-1 md:grid-cols-12 gap-3">
+              <input
+                type="text"
+                dir="ltr"
+                value={dbKey}
+                onChange={(e) => setDbKey(e.target.value)}
+                placeholder="Key (e.g. welcomeChannel)"
+                className="md:col-span-4 px-3.5 py-2 rounded-lg bg-[#070A0F] border border-[#283246] text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+              />
+              <input
+                type="text"
+                dir="ltr"
+                value={dbValue}
+                onChange={(e) => setDbValue(e.target.value)}
+                placeholder='Value (text or JSON e.g. {"enabled":true})'
+                className="md:col-span-6 px-3.5 py-2 rounded-lg bg-[#070A0F] border border-[#283246] text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+              />
+              <button
+                type="submit"
+                className="md:col-span-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+              >
+                حفظ السجل
+              </button>
+            </form>
+
+            {dbNotice && <p className="text-xs text-emerald-400">{dbNotice}</p>}
+
+            <div className="border border-[#1E2534] rounded-lg overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-[#0B0E14] border-b border-[#1E2534] text-slate-400">
+                  <tr>
+                    <th className="text-right font-medium px-4 py-3">المفتاح</th>
+                    <th className="text-right font-medium px-4 py-3">القيمة</th>
+                    <th className="text-left font-medium px-4 py-3">حذف</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E2534]">
+                  {dbEntries.length === 0 ? (
+                    <tr>
+                      <td colSpan={3} className="py-6 text-center text-slate-500">
+                        لا توجد سجلات بعد في database.json.
+                      </td>
+                    </tr>
+                  ) : (
+                    dbEntries.map(([k, v]) => (
+                      <tr key={k}>
+                        <td className="px-4 py-2.5 font-mono text-amber-300" dir="ltr">{k}</td>
+                        <td className="px-4 py-2.5 font-mono text-slate-200 max-w-md truncate" dir="ltr">
+                          {typeof v === 'string' ? v : JSON.stringify(v)}
+                        </td>
+                        <td className="px-4 py-2.5 text-left">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteDbKey(k)}
+                            aria-label={`حذف السجل ${k}`}
+                            className="p-1 text-slate-500 hover:text-red-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB: BACKUPS & ROLLBACK ================= */}
+        {activeTab === 'backups' && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-4">
+              <div className="flex items-center gap-2">
+                <Download className="w-5 h-5 text-blue-400" />
+                <h2 className="text-base font-bold text-white">تصدير نسخة احتياطية كاملة (ZIP)</h2>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                حمّل جميع ملفات اللوحة الحالية ({files.length} ملف) في أرشيف ZIP مضغوط على جهازك لحفظه أو نقله إلى أي خادم آخر.
+              </p>
+              <button
+                type="button"
+                onClick={handleExportZip}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>تحميل أرشيف ZIP الآن</span>
+              </button>
+            </div>
+
+            <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-4">
+              <div className="flex items-center gap-2">
+                <Archive className="w-5 h-5 text-purple-400" />
+                <h2 className="text-base font-bold text-white">استعادة من ملف ZIP</h2>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                ارفع ملف ZIP يحتوي على ملفات البوت ليتم استخراجها وحفظها داخل محرر الملفات تلقائياً (مع تجاهل مجلد node_modules).
+              </p>
+              <button
+                type="button"
+                onClick={() => zipInputRef.current?.click()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] text-slate-100 text-xs font-medium cursor-pointer"
+              >
+                <Upload className="w-4 h-4" />
+                <span>اختيار أرشيف ZIP للاستيراد</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB: PACKAGES (Node.js / Python) ================= */}
+        {activeTab === 'packages' && (
+          <div className="space-y-5">
+            <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-4">
+              <div>
+                <h2 className="text-base font-bold text-white">
+                  مدير {isPython ? 'حزم Python (requirements.txt)' : 'حزم Node.js (package.json)'}
+                </h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  أضف المكتبات التي يحتاجها بوتك ليتم تسجيلها مباشرة في ملف الاعتماديات.
+                </p>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleAddPackage(pkgName, pkgVer);
+                }}
+                className="flex flex-wrap gap-3"
+              >
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={pkgName}
+                  onChange={(e) => setPkgName(e.target.value)}
+                  placeholder={isPython ? 'discord.py' : 'discord.js'}
+                  className="flex-1 min-w-[180px] px-3.5 py-2 rounded-lg bg-[#070A0F] border border-[#283246] text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+                />
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={pkgVer}
+                  onChange={(e) => setPkgVer(e.target.value)}
+                  placeholder={isPython ? '>=2.4.0' : '^14.16.3'}
+                  className="w-36 px-3.5 py-2 rounded-lg bg-[#070A0F] border border-[#283246] text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>تثبيت الحزمة</span>
+                </button>
+              </form>
+
+              {pkgNotice && <p className="text-xs text-emerald-400">{pkgNotice}</p>}
+
+              <div className="pt-2">
+                <p className="text-xs text-slate-400 mb-2.5">حزم شائعة (تثبيت بنقرة):</p>
+                <div className="flex flex-wrap gap-2">
+                  {(isPython ? POPULAR_PYTHON_PACKAGES : POPULAR_NODE_PACKAGES).map((pkg) => (
+                    <button
+                      key={pkg.name}
+                      type="button"
+                      onClick={() => handleAddPackage(pkg.name, pkg.version)}
+                      className="px-3 py-1.5 rounded-lg bg-[#0B0E14] border border-[#283246] hover:border-blue-500 text-xs font-mono text-slate-200 cursor-pointer"
+                      dir="ltr"
+                    >
+                      + {pkg.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-[#11151E] border border-[#1E2534] rounded-xl overflow-hidden">
+              <div className="px-5 py-3 border-b border-[#1E2534] text-xs font-semibold text-white">
+                الحزم المثبتة ({installedPackages.length})
+              </div>
+              <div className="divide-y divide-[#1E2534]">
+                {installedPackages.length === 0 ? (
+                  <p className="p-6 text-center text-xs text-slate-500">لا توجد حزم مضافة بعد.</p>
+                ) : (
+                  installedPackages.map((p) => (
+                    <div key={p.name} className="px-5 py-3 flex items-center justify-between">
+                      <div className="flex items-center gap-3 font-mono text-xs" dir="ltr">
+                        <span className="text-white font-semibold">{p.name}</span>
+                        <span className="text-slate-400">{p.version}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRemovePackage(p.name)}
+                        aria-label={`إزالة ${p.name}`}
+                        className="p-1.5 text-slate-500 hover:text-red-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB: SECURITY & ENV VARS ================= */}
+        {activeTab === 'security' && (
+          <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-6">
+            <div>
+              <h2 className="text-base font-bold text-white mb-1">متغيرات البيئة والتوكنات السرية</h2>
+              <p className="text-xs text-slate-400">
+                أضف <span className="font-mono text-slate-200">DISCORD_TOKEN</span> وأي مفاتيح API أخرى بأمان.
+              </p>
+            </div>
+
+            <form onSubmit={handleAddEnv} className="grid grid-cols-1 md:grid-cols-12 gap-3 pb-5 border-b border-[#1E2534]">
+              <input
+                type="text"
+                dir="ltr"
+                value={newEnvKey}
+                onChange={(e) => setNewEnvKey(e.target.value.toUpperCase())}
+                placeholder="DISCORD_TOKEN"
+                className="md:col-span-3 px-3 py-2 rounded-lg bg-[#070A0F] border border-[#283246] text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+              />
+              <input
+                type={newEnvSecret ? 'password' : 'text'}
+                dir="ltr"
+                value={newEnvVal}
+                onChange={(e) => setNewEnvVal(e.target.value)}
+                placeholder="القيمة..."
+                className="md:col-span-5 px-3 py-2 rounded-lg bg-[#070A0F] border border-[#283246] text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+              />
+              <label className="md:col-span-2 flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newEnvSecret}
+                  onChange={(e) => setNewEnvSecret(e.target.checked)}
+                  className="accent-blue-600"
+                />
+                <span>متغير سري</span>
+              </label>
+              <button
+                type="submit"
+                className="md:col-span-2 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>حفظ</span>
+              </button>
+            </form>
+
+            {envError && <p className="text-xs text-red-400">{envError}</p>}
+
+            <div className="divide-y divide-[#1E2534]">
+              {envVars.map((item) => {
+                const isShown = !item.isSecret || Boolean(revealedEnvIds[item.id]);
+                return (
+                  <div key={item.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-mono text-xs font-semibold text-amber-300" dir="ltr">
+                        {item.key}
+                      </p>
+                      <p className="font-mono text-xs text-slate-400 truncate mt-0.5" dir="ltr">
+                        {item.value ? (isShown ? item.value : '••••••••••••••••••••••') : '(فارغ)'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {item.isSecret && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRevealedEnvIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                          }
+                          aria-label={isShown ? `إخفاء ${item.key}` : `إظهار ${item.key}`}
+                          className="p-2 rounded-lg border border-[#283246] text-slate-300 hover:text-white cursor-pointer"
+                        >
+                          {isShown ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(item.id, item.value)}
+                        aria-label={`نسخ ${item.key}`}
+                        className="p-2 rounded-lg border border-[#283246] text-slate-300 hover:text-white cursor-pointer"
+                      >
+                        {copiedId === item.id ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await deleteBotEnvApi(bot.id, item.id);
+                          setEnvVars(res.envVars);
+                        }}
+                        aria-label={`حذف ${item.key}`}
+                        className="p-2 rounded-lg border border-[#283246] text-slate-400 hover:text-red-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB: SETTINGS & TEAM ================= */}
+        {activeTab === 'settings' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <form
+              onSubmit={handleSaveSettings}
+              className="lg:col-span-8 bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-4"
+            >
+              <h2 className="text-base font-bold text-white">إعدادات اللوحة والتشغيل</h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="s-name" className="block text-xs text-slate-300 mb-1.5">اسم اللوحة</label>
+                  <input
+                    id="s-name"
+                    type="text"
+                    value={sName}
+                    onChange={(e) => setSName(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#070A0F] border border-[#283246] text-sm text-white focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="s-runtime" className="block text-xs text-slate-300 mb-1.5">بيئة التشغيل</label>
+                  <select
+                    id="s-runtime"
+                    value={sRuntime}
+                    onChange={(e) => setSRuntime(e.target.value as BotRuntime)}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#070A0F] border border-[#283246] text-sm text-white"
+                  >
+                    {(Object.keys(RUNTIME_LABELS) as BotRuntime[]).map((rt) => (
+                      <option key={rt} value={rt}>{RUNTIME_LABELS[rt]}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label htmlFor="s-desc" className="block text-xs text-slate-300 mb-1.5">الوصف</label>
+                <input
+                  id="s-desc"
+                  type="text"
+                  value={sDesc}
+                  onChange={(e) => setSDesc(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#070A0F] border border-[#283246] text-sm text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="s-client" className="block text-xs text-slate-300 mb-1.5">Discord Client ID</label>
+                  <input
+                    id="s-client"
+                    type="text"
+                    dir="ltr"
+                    value={sClientId}
+                    onChange={(e) => setSClientId(e.target.value.replace(/[^\d]/g, ''))}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#070A0F] border border-[#283246] text-sm font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="s-cmd" className="block text-xs text-slate-300 mb-1.5">أمر التشغيل</label>
+                  <input
+                    id="s-cmd"
+                    type="text"
+                    dir="ltr"
+                    value={sStartCmd}
+                    onChange={(e) => setSStartCmd(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#070A0F] border border-[#283246] text-sm font-mono text-white"
+                  />
+                </div>
+              </div>
+              <label className="flex items-center gap-2.5 text-sm text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sAutoRestart}
+                  onChange={(e) => setSAutoRestart(e.target.checked)}
+                  className="w-4 h-4 accent-blue-600"
+                />
+                <span>إعادة التشغيل التلقائي عند توقف العملية</span>
+              </label>
+              {settingsMsg && (
+                <p className={`text-xs ${settingsMsg.type === 'ok' ? 'text-emerald-400' : 'text-red-400'}`}>
+                  {settingsMsg.text}
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={!perms.canEditSettings}
+                className="px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-sm font-medium cursor-pointer"
+              >
+                حفظ الإعدادات
+              </button>
+            </form>
+
+            <div className="lg:col-span-4 space-y-5">
+              <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-5 space-y-3">
+                <h3 className="text-sm font-semibold text-white">رابط دعوة البوت</h3>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  أضف Client ID لإنتاج رابط دعوة مباشر لإدخال البوت إلى سيرفرك.
+                </p>
+                {inviteUrl ? (
+                  <a
+                    href={inviteUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#171D2A] border border-[#283246] text-xs text-white hover:bg-[#1F283A]"
+                  >
+                    <span>فتح رابط الدعوة</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                ) : (
+                  <p className="text-xs text-slate-500">أدخل Client ID صحيح (15–22 رقماً).</p>
+                )}
+              </div>
+
+              {isBotOwnerOrAdmin && (
+                <>
+                  <div className="bg-[#11151E] border border-amber-500/30 rounded-xl p-5 space-y-3">
+                    <div className="flex items-center gap-2 text-amber-300">
+                      <ArrowLeftRight className="w-4 h-4 shrink-0" />
+                      <h3 className="text-sm font-semibold">نقل ملكية البوت</h3>
+                    </div>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      أدخل آيدي ديسكورد المستلم لنقل البوت إليه فوراً. سيختفي البوت من حسابك مباشرة بمجرد التأكيد.
+                    </p>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={transferId}
+                      onChange={(e) => {
+                        setTransferId(e.target.value.replace(/[^\d]/g, '').slice(0, 20));
+                        setConfirmTransfer(false);
+                        setTransferErr(null);
+                      }}
+                      placeholder="Discord ID المستلم (مثال: 985585138463289344)"
+                      className="w-full px-3 py-2 rounded-lg bg-[#070A0F] border border-[#283246] text-xs font-mono text-white focus:outline-none focus:border-amber-500"
+                    />
+                    {transferErr && <p className="text-xs text-red-400">{transferErr}</p>}
+                    {!confirmTransfer ? (
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={() => {
+                          const clean = transferId.trim();
+                          if (!isValidDiscordSnowflake(clean)) {
+                            setTransferErr('آيدي ديسكورد غير صحيح (يجب أن يكون 17-20 رقماً).');
+                            return;
+                          }
+                          setTransferErr(null);
+                          setConfirmTransfer(true);
+                        }}
+                        className="w-full px-4 py-2 rounded-lg border border-amber-500/40 text-amber-300 hover:bg-amber-500/15 text-xs font-medium cursor-pointer"
+                      >
+                        نقل الملكية
+                      </button>
+                    ) : (
+                      <div className="space-y-2">
+                        <p className="text-[11px] text-amber-200/90">
+                          هل أنت متأكد من نقل "{bot.name}" إلى <span className="font-mono" dir="ltr">{transferId.trim()}</span>؟
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={busyAction}
+                            onClick={async () => {
+                              setBusyAction(true);
+                              setTransferErr(null);
+                              try {
+                                const clean = transferId.trim();
+                                await transferBotOwnershipApi(bot.id, clean);
+                                if (onTransferred) {
+                                  onTransferred(bot.name, clean);
+                                } else {
+                                  onDeleted();
+                                }
+                              } catch (err) {
+                                setTransferErr(err instanceof Error ? err.message : 'تعذر نقل الملكية.');
+                                setConfirmTransfer(false);
+                              } finally {
+                                setBusyAction(false);
+                              }
+                            }}
+                            className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-medium cursor-pointer"
+                          >
+                            تأكيد النقل فوراً
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmTransfer(false)}
+                            className="px-4 py-2 rounded-lg border border-[#283246] text-slate-300 text-xs cursor-pointer"
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-[#11151E] border border-red-500/25 rounded-xl p-5 space-y-3">
+                    <h3 className="text-sm font-semibold text-red-400">حذف اللوحة</h3>
+                    <p className="text-xs text-slate-400">إزالة لوحة البوت وملفاتها نهائياً من حسابك.</p>
+                    {!confirmDelete ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(true)}
+                        className="px-4 py-2 rounded-lg border border-red-500/40 text-red-300 hover:bg-red-500/15 text-xs font-medium cursor-pointer"
+                      >
+                        حذف لوحة البوت
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={async () => {
+                            setBusyAction(true);
+                            await deleteBotApi(bot.id);
+                            onDeleted();
+                          }}
+                          className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-medium cursor-pointer"
+                        >
+                          تأكيد الحذف
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDelete(false)}
+                          className="px-4 py-2 rounded-lg border border-[#283246] text-slate-300 text-xs cursor-pointer"
+                        >
+                          إلغاء
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="lg:col-span-12">
+              <BotTeamPanel
+                botId={bot.id}
+                isBotOwnerOrAdmin={isBotOwnerOrAdmin}
+                collaborators={collaborators}
+                onCollaboratorsChange={setCollaborators}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

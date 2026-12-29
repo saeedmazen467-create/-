@@ -1,0 +1,294 @@
+export type PlanId = 'starter' | 'pro' | 'enterprise';
+export type SubscriptionStatus = 'active' | 'suspended' | 'expired';
+export type RequestStatus = 'pending' | 'approved' | 'rejected';
+export type BillingCycle = 'monthly' | 'quarterly' | 'yearly';
+export type RequestType = 'new' | 'upgrade' | 'renew';
+export type BotRuntime = 'nodejs20' | 'python312' | 'bun1';
+export type BotTemplate = 'moderation' | 'music' | 'tickets' | 'welcome' | 'custom';
+export type BotStatus = 'online' | 'offline' | 'starting' | 'error';
+export type FileLanguage = 'javascript' | 'typescript' | 'python' | 'json' | 'text' | 'env';
+export type LogLevel = 'info' | 'warn' | 'error' | 'cmd' | 'system';
+
+export interface PlanSpec {
+  id: PlanId;
+  nameAr: string;
+  audienceAr: string;
+  priceMonthlyUsd: number;
+  priceYearlyUsd: number;
+  maxBots: number;
+  maxRamMb: number;
+  maxStorageMb: number;
+  cpuLimitPct: number;
+  supportLevelAr: string;
+  backupFrequencyAr: string;
+}
+
+export interface DiscordUserProfile {
+  discordId: string;
+  username: string;
+  globalName: string;
+  discriminator: string;
+  avatarHash: string | null;
+  avatarUrl: string;
+  bannerHash: string | null;
+  bannerUrl: string | null;
+  bannerColor: string | null;
+  accentColor: number | null;
+  email: string;
+  verified: boolean;
+  locale: string;
+  mfaEnabled: boolean;
+  flags: number;
+  publicFlags: number;
+  premiumType: number;
+  createdAtMs: number;
+  accountCreatedAtMs: number | null;
+  firstLoginAtMs: number;
+  lastLoginAtMs: number;
+  loginCount: number;
+}
+
+export interface StaffAdminDoc {
+  discordId: string;
+  note: string;
+  addedBy: string;
+  addedAtMs: number;
+  username?: string;
+  globalName?: string;
+  avatarUrl?: string;
+}
+
+export interface BanRecordDoc {
+  discordId: string;
+  reason: string;
+  bannedBy: string;
+  bannedAtMs: number;
+  active: boolean;
+  username?: string;
+  globalName?: string;
+  avatarUrl?: string;
+}
+
+export interface SubscriptionDoc {
+  userId: string;
+  userEmail: string;
+  displayName: string;
+  planId: PlanId;
+  status: SubscriptionStatus;
+  maxBots: number;
+  maxRamMb: number;
+  maxStorageMb: number;
+  allowTemplates?: boolean;
+  activatedByCode: string;
+  startsAt?: number | { toMillis: () => number; seconds: number } | Date | null;
+  expiresAt?: number | { toMillis: () => number; seconds: number } | Date | null;
+  createdAt?: number | unknown;
+  updatedAt?: number | unknown;
+}
+
+export interface SubscriptionRequestDoc {
+  id: string;
+  userId: string;
+  userEmail: string;
+  displayName: string;
+  discordUsername: string;
+  planId: PlanId;
+  billingCycle: BillingCycle;
+  requestType: RequestType;
+  note: string;
+  status: RequestStatus;
+  adminNote: string;
+  createdAt?: number | { toMillis: () => number } | null;
+  updatedAt?: number | { toMillis: () => number } | null;
+}
+
+export interface ActivationCodeDoc {
+  code: string;
+  planId: PlanId;
+  durationDays: number;
+  maxBots?: number;
+  allowTemplates?: boolean;
+  isUsed: boolean;
+  usedBy: string;
+  usedByEmail: string;
+  createdBy: string;
+  note: string;
+  createdAt?: number | { toMillis: () => number } | null;
+  updatedAt?: number | { toMillis: () => number } | null;
+}
+
+export interface BotCollaboratorPermissions {
+  canViewConsole: boolean;
+  canSendCommands: boolean;
+  canStart: boolean;
+  canStop: boolean;
+  canRestart: boolean;
+  canEditFiles: boolean;
+  canDeleteFiles: boolean;
+  canManagePackages: boolean;
+  canManageDatabase: boolean;
+  canManageEnv: boolean;
+  canEditSettings: boolean;
+}
+
+export interface BotCollaboratorDoc {
+  discordId: string;
+  label: string;
+  addedBy: string;
+  addedAtMs: number;
+  permissions: BotCollaboratorPermissions;
+  username?: string;
+  globalName?: string;
+  avatarUrl?: string;
+}
+
+export interface AiDiagnosisResponse {
+  summary: string;
+  rootCause: string;
+  steps: string[];
+  suggestedFix: {
+    hasCodeFix: boolean;
+    targetFilePath: string;
+    explanation: string;
+    fixedContent: string;
+    suggestedStartCommand?: string;
+  };
+  analyzedAtMs: number;
+}
+
+export interface DiscordBotDoc {
+  id: string;
+  ownerId: string;
+  name: string;
+  description: string;
+  runtime: BotRuntime;
+  template: BotTemplate;
+  status: BotStatus;
+  clientId: string;
+  startCommand: string;
+  ramLimitMb: number;
+  cpuLimitPct: number;
+  autoRestart: boolean;
+  guildCount: number;
+  pingMs: number;
+  uptimeSeconds: number;
+  lastStartedAtMs: number;
+  collaborators?: BotCollaboratorDoc[];
+  isShared?: boolean;
+  ownerDisplayName?: string;
+  myPermissions?: BotCollaboratorPermissions;
+  createdAt?: number | unknown;
+  updatedAt?: number | unknown;
+}
+
+export interface BotFileDoc {
+  id: string;
+  path: string;
+  language: FileLanguage;
+  content: string;
+  sizeBytes: number;
+  updatedAt?: number | { toMillis: () => number } | null;
+}
+
+export interface BotEnvVarDoc {
+  id: string;
+  key: string;
+  value: string;
+  isSecret: boolean;
+  updatedAt?: number | { toMillis: () => number } | null;
+}
+
+export interface BotLogDoc {
+  id: string;
+  level: LogLevel;
+  message: string;
+  timestampMs: number;
+  createdAt?: number | unknown;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  oauthConfigured: boolean;
+  ownerDiscordId: string;
+  user: DiscordUserProfile | null;
+  isOwner: boolean;
+  isAdmin: boolean;
+  isBanned: boolean;
+  banReason: string | null;
+  subscription: SubscriptionDoc | null;
+  requests: SubscriptionRequestDoc[];
+  hasSharedBots?: boolean;
+}
+
+export interface AdminUserSummary {
+  profile: DiscordUserProfile;
+  subscription: SubscriptionDoc | null;
+  isOwner: boolean;
+  isAdmin: boolean;
+  isBanned: boolean;
+  banReason: string | null;
+  botCount: number;
+  onlineBotCount: number;
+}
+
+export interface AdminBotWithOwner extends DiscordBotDoc {
+  owner: DiscordUserProfile | null;
+  ownerSubscription: SubscriptionDoc | null;
+  ownerBanned: boolean;
+  fileCount: number;
+  hasToken: boolean;
+}
+
+export interface AdminOverviewResponse {
+  users: AdminUserSummary[];
+  bots: AdminBotWithOwner[];
+  staff: StaffAdminDoc[];
+  bans: BanRecordDoc[];
+  requests: SubscriptionRequestDoc[];
+  codes: ActivationCodeDoc[];
+  plans: PlanSpec[];
+  stats: {
+    totalUsers: number;
+    activeSubs: number;
+    totalBots: number;
+    onlineBots: number;
+    bannedUsers: number;
+    staffCount: number;
+    pendingRequests: number;
+    unusedCodes: number;
+  };
+}
+
+export interface BotGuildSummary {
+  id: string;
+  name: string;
+  iconUrl: string | null;
+  isOwner: boolean;
+  channelUrl: string;
+  inviteUrl: string | null;
+}
+
+export interface AdminBotGuildsInfo {
+  botId: string;
+  status: 'ok' | 'no_token' | 'error';
+  message?: string;
+  botAvatarUrl?: string | null;
+  botTag?: string | null;
+  botInviteUrl?: string | null;
+  guildCount: number;
+  guilds: BotGuildSummary[];
+  fetchedAtMs: number;
+}
+
+export interface AdminBotInspectResponse {
+  bot: AdminBotWithOwner;
+  files: BotFileDoc[];
+  envVars: Array<{
+    id: string;
+    key: string;
+    maskedValue: string;
+    isSecret: boolean;
+    hasValue: boolean;
+  }>;
+  logs: BotLogDoc[];
+}
