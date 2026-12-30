@@ -17,6 +17,7 @@ import type {
   DiscordBotDoc,
   FileLanguage,
   LogLevel,
+  PendingBotAction,
   PlanId,
   PlanSpec,
   RequestType,
@@ -125,6 +126,8 @@ export function fetchBotWorkspace(botId: string): Promise<{
   myPermissions: BotCollaboratorPermissions;
   isBotOwnerOrAdmin: boolean;
   detectedTokens?: DetectedTokenLocation[];
+  pendingAction?: PendingBotAction | null;
+  botWorkDir?: string;
 }> {
   return apiRequest(`/api/bots/${encodeURIComponent(botId)}`);
 }
@@ -188,7 +191,13 @@ export function updateBotPowerApi(
   status: BotStatus,
   logMessage?: string,
   action?: 'start' | 'stop' | 'restart',
-): Promise<{ bot: DiscordBotDoc; logs: BotLogDoc[]; startupWarning?: string | null }> {
+): Promise<{
+  bot: DiscordBotDoc;
+  logs: BotLogDoc[];
+  startupWarning?: string | null;
+  pendingAction?: PendingBotAction | null;
+  botWorkDir?: string;
+}> {
   return apiRequest(`/api/bots/${encodeURIComponent(botId)}/power`, {
     method: 'POST',
     body: JSON.stringify({ status, logMessage, action }),
@@ -251,10 +260,34 @@ export function scanBotTokensApi(
 export function diagnoseBotAiApi(
   botId: string,
   userNote?: string,
-): Promise<{ diagnosis: AiDiagnosisResponse }> {
+): Promise<{ diagnosis: AiDiagnosisResponse; pendingAction?: PendingBotAction | null }> {
   return apiRequest(`/api/bots/${encodeURIComponent(botId)}/ai-diagnose`, {
     method: 'POST',
     body: JSON.stringify({ userNote: userNote || '' }),
+  });
+}
+
+export function applyBotActionApi(
+  botId: string,
+  actionId: string,
+): Promise<{
+  ok: boolean;
+  bot: DiscordBotDoc;
+  files: BotFileDoc[];
+  logs: BotLogDoc[];
+  pendingAction?: PendingBotAction | null;
+}> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/apply-action`, {
+    method: 'POST',
+    body: JSON.stringify({ actionId }),
+  });
+}
+
+export function rejectBotActionApi(
+  botId: string,
+): Promise<{ ok: boolean; logs: BotLogDoc[]; pendingAction?: PendingBotAction | null }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/reject-action`, {
+    method: 'POST',
   });
 }
 

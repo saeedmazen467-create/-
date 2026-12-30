@@ -25,6 +25,7 @@ import type {
   DiscordUserProfile,
   FileLanguage,
   LogLevel,
+  PendingBotAction,
   PlanId,
   RequestType,
   SubscriptionDoc,
@@ -37,6 +38,9 @@ import {
 import {
   deleteBotWorkDir,
   getBotProcessInfo,
+  getBotWorkDir,
+  isSafeStartCommand,
+  runApprovedBotAction,
   startBotProcess,
   stopAllBotProcesses,
   stopBotProcess,
@@ -101,6 +105,15 @@ app.use(cookieParser());
 
 const db = loadDb();
 hydrateSessions(db.sessions);
+const pendingBotActions = new Map<string, PendingBotAction>();
+
+function getSafeBotWorkDir(botId: string): string {
+  try {
+    return getBotWorkDir(botId);
+  } catch {
+    return '';
+  }
+}
 
 function saveDb() {
   db.sessions = exportSessions();
@@ -465,11 +478,121 @@ function detectStartupWarning(bot: DiscordBotDoc): string | null {
   return null;
 }
 
+function createBotProcessCallbacks(botId: string) {
+  let logSaveTimer: NodeJS.Timeout | null = null;
+  const scheduleLogSave = () => {
+    if (logSaveTimer) return;
+    logSaveTimer = setTimeout(() => {
+      logSaveTimer = null;
+      saveDb();
+    }, 1000);
+  };
+
+  return {
+    onLog: (level: LogLevel, message: string) => {
+      if (!db.bots[botId]) return;
+      appendLogInternal(botId, level, message);
+      scheduleLogSave();
+    },
+    onNeedsAction: (action: PendingBotAction) => {
+      if (!db.bots[botId]) return;
+      pendingBotActions.set(botId, action);
+      saveDb();
+    },
+    onExit: (code: number | null, signal: NodeJS.Signals | null, wasManualStop: boolean) => {
+      const target = db.bots[botId];
+      if (!target) return;
+      if (wasManualStop) {
+        target.status = 'offline';
+        target.pingMs = 0;
+        target.uptimeSeconds = 0;
+        appendLogInternal(target.id, 'system', '[STOPPED] تم إيقاف عملية البوت بنجاح.');
+      } else if (code === 0) {
+        target.status = 'offline';
+        target.pingMs = 0;
+        target.uptimeSeconds = 0;
+        appendLogInternal(
+          target.id,
+          'warn',
+          `[EXITED] توقف البوت طبيعياً (code: 0${signal ? `, signal: ${signal}` : ''}).`,
+        );
+      } else {
+        target.status = 'error';
+        target.pingMs = 0;
+        target.uptimeSeconds = 0;
+        appendLogInternal(
+          target.id,
+          'error',
+          `[CRASH] توقف البوت بسبب خطأ (exit code: ${code ?? 'unknown'}${signal ? `, signal: ${signal}` : ''}).`,
+        );
+        if (process.env['GEMINI_API_KEY']) {
+          const currentFiles = db.botFiles[target.id] || [];
+          const currentEnvs = db.botEnvVars[target.id] || [];
+          const currentDetected = getSafeDetectedTokens(currentFiles);
+          const currentResolved = resolvePrimaryBotToken(currentEnvs, currentFiles);
+          const existingAction = pendingBotActions.get(target.id) || null;
+          void diagnoseBotIssue({
+            botName: target.name,
+            runtime: target.runtime,
+            startCommand: target.startCommand,
+            hasToken: Boolean(currentResolved.token),
+            envKeys: currentEnvs.map((e) => e.key),
+            files: currentFiles,
+            logs: db.botLogs[target.id] || [],
+            detectedTokens: currentDetected,
+            botWorkDir: getSafeBotWorkDir(target.id),
+            userNote: `توقف البوت أثناء التشغيل برمز خروج ${code ?? 'unknown'}. لا تنفذ أي إجراء — اقترح الحل واشرح ماذا سيحدث للموافقة أولاً.`,
+          })
+            .then((diag) => {
+              if (!db.bots[target.id]) return;
+              appendLogInternal(
+                target.id,
+                'system',
+                `[AI CHECK] ${diag.summary} — السبب: ${diag.rootCause}`,
+              );
+              // Store AI proposal ONLY for user approval (never auto-execute!)
+              if (diag.proposedAction) {
+                if (!existingAction) {
+                  pendingBotActions.set(target.id, diag.proposedAction);
+                  appendLogInternal(
+                    target.id,
+                    'system',
+                    `[APPROVAL NEEDED] جهّز الذكاء الاصطناعي حلاً مقترحاً (${diag.proposedAction.titleAr}) — بانتظار موافقتك قبل التنفيذ.`,
+                  );
+                } else if (existingAction.source === 'auto_detector' && diag.proposedAction.type === existingAction.type) {
+                  // Enrich the deterministic card with AI's deeper explanation & impact list
+                  pendingBotActions.set(target.id, {
+                    ...existingAction,
+                    source: 'ai_gemini',
+                    problemAr: diag.summary || existingAction.problemAr,
+                    reasonAr: diag.rootCause || existingAction.reasonAr,
+                    whatWillHappenAr:
+                      diag.whatWillHappenAr && diag.whatWillHappenAr.length > 0
+                        ? diag.whatWillHappenAr
+                        : existingAction.whatWillHappenAr,
+                  });
+                }
+              }
+              saveDb();
+            })
+            .catch(() => {
+              // Keep real crash log clean if Gemini API is unavailable
+            });
+        }
+      }
+      target.updatedAt = Date.now();
+      saveDb();
+    },
+  };
+}
+
 async function launchRealBot(bot: DiscordBotDoc): Promise<{ started: boolean; error?: string }> {
   const envs = db.botEnvVars[bot.id] || [];
   const files = db.botFiles[bot.id] || [];
   const resolved = resolvePrimaryBotToken(envs, files);
   const fileTokens = getSafeDetectedTokens(files).filter((t) => t.hasValue && !t.isPlaceholder);
+
+  pendingBotActions.delete(bot.id);
 
   if (resolved.source === 'file' && fileTokens.length > 0) {
     const labels = fileTokens
@@ -484,84 +607,14 @@ async function launchRealBot(bot: DiscordBotDoc): Promise<{ started: boolean; er
     );
   }
 
-  let logSaveTimer: NodeJS.Timeout | null = null;
-  const scheduleLogSave = () => {
-    if (logSaveTimer) return;
-    logSaveTimer = setTimeout(() => {
-      logSaveTimer = null;
-      saveDb();
-    }, 1000);
-  };
-
+  const callbacks = createBotProcessCallbacks(bot.id);
   try {
     await startBotProcess({
       bot,
       files,
       envVars: envs,
       resolvedPrimaryToken: resolved.token || undefined,
-      onLog: (level, message) => {
-        if (!db.bots[bot.id]) return;
-        appendLogInternal(bot.id, level, message);
-        scheduleLogSave();
-      },
-      onExit: (code, signal, wasManualStop) => {
-        const target = db.bots[bot.id];
-        if (!target) return;
-        if (wasManualStop) {
-          target.status = 'offline';
-          target.pingMs = 0;
-          target.uptimeSeconds = 0;
-          appendLogInternal(target.id, 'system', '[STOPPED] تم إيقاف عملية البوت بنجاح.');
-        } else if (code === 0) {
-          target.status = 'offline';
-          target.pingMs = 0;
-          target.uptimeSeconds = 0;
-          appendLogInternal(target.id, 'warn', `[EXITED] توقف البوت طبيعياً (code: 0${signal ? `, signal: ${signal}` : ''}).`);
-        } else {
-          target.status = 'error';
-          target.pingMs = 0;
-          target.uptimeSeconds = 0;
-          appendLogInternal(
-            target.id,
-            'error',
-            `[CRASH] توقف البوت بسبب خطأ (exit code: ${code ?? 'unknown'}${signal ? `, signal: ${signal}` : ''}).`,
-          );
-          if (process.env['GEMINI_API_KEY']) {
-            const currentFiles = db.botFiles[target.id] || [];
-            const currentEnvs = db.botEnvVars[target.id] || [];
-            const currentDetected = getSafeDetectedTokens(currentFiles);
-            const currentResolved = resolvePrimaryBotToken(currentEnvs, currentFiles);
-            void diagnoseBotIssue({
-              botName: target.name,
-              runtime: target.runtime,
-              startCommand: target.startCommand,
-              hasToken: Boolean(currentResolved.token),
-              envKeys: currentEnvs.map((e) => e.key),
-              files: currentFiles,
-              logs: db.botLogs[target.id] || [],
-              detectedTokens: currentDetected,
-              userNote: `توقف البوت أثناء التشغيل برمز خروج ${code ?? 'unknown'}`,
-            })
-              .then((diag) => {
-                if (!db.bots[target.id]) return;
-                appendLogInternal(target.id, 'system', `[AI AUTO-CHECK] ${diag.summary} — السبب: ${diag.rootCause}`);
-                if (diag.suggestedFix.suggestedStartCommand) {
-                  appendLogInternal(
-                    target.id,
-                    'system',
-                    `[AI START CMD] أمر التشغيل المقترح: ${diag.suggestedFix.suggestedStartCommand}`,
-                  );
-                }
-                saveDb();
-              })
-              .catch(() => {
-                // Keep real crash log clean if Gemini API is unavailable
-              });
-          }
-        }
-        target.updatedAt = Date.now();
-        saveDb();
-      },
+      ...callbacks,
     });
     return { started: true };
   } catch (err) {
@@ -1003,6 +1056,8 @@ app.get('/api/bots/:botId', requireAuth, requireBotWorkspaceAccess, (req: Authed
     myPermissions: perms,
     isBotOwnerOrAdmin: ownerOrAdmin,
     detectedTokens,
+    pendingAction: pendingBotActions.get(bot.id) || null,
+    botWorkDir: getSafeBotWorkDir(bot.id),
   });
 });
 
@@ -1051,6 +1106,7 @@ app.delete('/api/bots/:botId', requireTrustedOrigin, requireAuth, requireActiveS
     return;
   }
   await deleteBotWorkDir(bot.id);
+  pendingBotActions.delete(bot.id);
   delete db.bots[bot.id];
   delete db.botFiles[bot.id];
   delete db.botEnvVars[bot.id];
@@ -1155,6 +1211,7 @@ app.post('/api/bots/:botId/power', requireTrustedOrigin, requireAuth, requireBot
 
   if (status === 'offline' || action === 'stop') {
     const hadProc = await stopBotProcess(bot.id);
+    pendingBotActions.delete(bot.id);
     bot.status = 'offline';
     bot.pingMs = 0;
     bot.uptimeSeconds = 0;
@@ -1192,6 +1249,8 @@ app.post('/api/bots/:botId/power', requireTrustedOrigin, requireAuth, requireBot
     },
     logs: perms.canViewConsole ? db.botLogs[bot.id] || [] : [],
     startupWarning,
+    pendingAction: pendingBotActions.get(bot.id) || null,
+    botWorkDir: getSafeBotWorkDir(bot.id),
   });
 });
 
@@ -1536,14 +1595,199 @@ app.post('/api/bots/:botId/ai-diagnose', requireTrustedOrigin, requireAuth, requ
       logs: db.botLogs[bot.id] || [],
       detectedTokens,
       userNote,
+      botWorkDir: getSafeBotWorkDir(bot.id),
     });
-    res.json({ diagnosis });
+    if (diagnosis.proposedAction) {
+      pendingBotActions.set(bot.id, diagnosis.proposedAction);
+      appendLogInternal(
+        bot.id,
+        'system',
+        `[APPROVAL NEEDED] اقترح الذكاء الاصطناعي إجراءً (${diagnosis.proposedAction.titleAr}) — لن يُنفذ قبل موافقتك.`,
+      );
+      saveDb();
+    }
+    res.json({
+      diagnosis,
+      pendingAction: pendingBotActions.get(bot.id) || null,
+    });
   } catch (err) {
     console.error('AI diagnose error:', err);
     res.status(502).json({
       error: err instanceof Error ? err.message : 'تعذر الاتصال بخدمة الذكاء الاصطناعي حالياً.',
     });
   }
+});
+
+// Explicit Approval / Rejection endpoints for AI & Smart Recovery actions
+app.post('/api/bots/:botId/apply-action', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, async (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms) {
+    res.status(403).json({ error: 'غير مصرح بتنفيذ إجراءات على هذا البوت.' });
+    return;
+  }
+  const action = pendingBotActions.get(bot.id);
+  if (!action) {
+    res.status(404).json({ error: 'لا يوجد إجراء مقترح بانتظار الموافقة حالياً.' });
+    return;
+  }
+  const requestedId = typeof req.body?.actionId === 'string' ? req.body.actionId.trim() : '';
+  if (requestedId && requestedId !== action.id) {
+    res.status(409).json({ error: 'تغيّر الإجراء المقترح. يرجى مراجعة التفاصيل الجديدة والموافقة عليها.' });
+    return;
+  }
+
+  // Enforce strict per-action permissions
+  if (
+    (action.type === 'npm_install_ignore_scripts' ||
+      action.type === 'npm_install_force' ||
+      action.type === 'install_missing_package') &&
+    !perms.canManagePackages &&
+    !perms.canStart &&
+    !perms.canRestart
+  ) {
+    res.status(403).json({ error: 'لا تملك صلاحية إدارة الحزم أو تشغيل البوت لتنفيذ هذا الإجراء.' });
+    return;
+  }
+  if (action.type === 'apply_code_fix' && !perms.canEditFiles) {
+    res.status(403).json({ error: 'لا تملك صلاحية تعديل الملفات لتطبيق هذا الإصلاح.' });
+    return;
+  }
+  if (action.type === 'update_start_command' && !perms.canEditSettings) {
+    res.status(403).json({ error: 'لا تملك صلاحية تعديل إعدادات التشغيل.' });
+    return;
+  }
+
+  pendingBotActions.delete(bot.id);
+  appendLogInternal(
+    bot.id,
+    'system',
+    `[APPROVED] وافق ${ctx.user.username} على تنفيذ: ${action.titleAr} (${action.commandPreview})`,
+  );
+
+  try {
+    const envs = db.botEnvVars[bot.id] || [];
+    const files = db.botFiles[bot.id] || [];
+    const resolved = resolvePrimaryBotToken(envs, files);
+
+    if (
+      action.type === 'npm_install_ignore_scripts' ||
+      action.type === 'npm_install_force' ||
+      action.type === 'install_missing_package'
+    ) {
+      bot.status = 'online';
+      bot.pingMs = 0;
+      bot.uptimeSeconds = 0;
+      bot.lastStartedAtMs = Date.now();
+      bot.updatedAt = Date.now();
+      const callbacks = createBotProcessCallbacks(bot.id);
+      await runApprovedBotAction({
+        action,
+        bot,
+        files,
+        envVars: envs,
+        resolvedPrimaryToken: resolved.token || undefined,
+        ...callbacks,
+      });
+    } else if (action.type === 'update_start_command') {
+      const nextCmd = action.payload.suggestedStartCommand?.trim() || '';
+      if (!isSafeStartCommand(nextCmd)) {
+        throw new Error('أمر التشغيل المقترح غير صالح لأسباب أمنية.');
+      }
+      bot.startCommand = nextCmd;
+      bot.status = 'online';
+      bot.lastStartedAtMs = Date.now();
+      bot.updatedAt = Date.now();
+      appendLogInternal(bot.id, 'system', `[APPROVED] تم تحديث أمر التشغيل إلى: ${nextCmd}`);
+      const launchRes = await launchRealBot(bot);
+      if (!launchRes.started) bot.status = 'error';
+    } else if (action.type === 'apply_code_fix') {
+      const targetPath = action.payload.targetFilePath?.trim() || '';
+      const fixedContent = action.payload.fixedContent || '';
+      const pathErr = validateFilePath(targetPath);
+      if (pathErr || !fixedContent || fixedContent.includes('<REDACTED_TOKEN:')) {
+        throw new Error('الإصلاح البرمجي المقترح غير آمن أو غير صالح.');
+      }
+      const list = (db.botFiles[bot.id] ??= []);
+      const existing = list.find((f) => f.path === targetPath);
+      const doc: BotFileDoc = {
+        id: existing?.id || sanitizeIdSegment(targetPath),
+        path: targetPath,
+        language: existing?.language || detectLanguageFromPath(targetPath),
+        content: fixedContent,
+        sizeBytes: Buffer.byteLength(fixedContent, 'utf8'),
+        updatedAt: Date.now(),
+      };
+      if (existing) {
+        const idx = list.findIndex((f) => f.id === existing.id);
+        list[idx] = doc;
+      } else {
+        list.push(doc);
+      }
+      appendLogInternal(bot.id, 'system', `[APPROVED] تم تطبيق التعديل المقترح على ${targetPath} — جاري إعادة التشغيل...`);
+      bot.status = 'online';
+      bot.lastStartedAtMs = Date.now();
+      bot.updatedAt = Date.now();
+      const launchRes = await launchRealBot(bot);
+      if (!launchRes.started) bot.status = 'error';
+    }
+
+    saveDb();
+    const procInfo = getBotProcessInfo(bot.id);
+    res.json({
+      ok: true,
+      bot: {
+        ...bot,
+        uptimeSeconds: procInfo.running ? procInfo.uptimeSeconds : 0,
+        isShared: bot.ownerId !== ctx.discordId,
+        myPermissions: perms,
+      },
+      files: db.botFiles[bot.id] || [],
+      logs: perms.canViewConsole ? db.botLogs[bot.id] || [] : [],
+      pendingAction: pendingBotActions.get(bot.id) || null,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'تعذر تنفيذ الإجراء الموافق عليه.';
+    appendLogInternal(bot.id, 'error', `[APPROVED ERROR] ${msg}`);
+    bot.status = 'error';
+    bot.updatedAt = Date.now();
+    saveDb();
+    res.status(400).json({ error: msg });
+  }
+});
+
+app.post('/api/bots/:botId/reject-action', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms) {
+    res.status(403).json({ error: 'غير مصرح.' });
+    return;
+  }
+  const action = pendingBotActions.get(bot.id);
+  if (action) {
+    pendingBotActions.delete(bot.id);
+    appendLogInternal(
+      bot.id,
+      'system',
+      `[ACTION REJECTED] رفض ${ctx.user.username} تنفيذ الإجراء المقترح (${action.titleAr}) — لم يتم تغيير أي ملف أو أمر.`,
+    );
+    saveDb();
+  }
+  res.json({
+    ok: true,
+    logs: perms.canViewConsole ? db.botLogs[bot.id] || [] : [],
+    pendingAction: null,
+  });
 });
 
 // =========================================================================

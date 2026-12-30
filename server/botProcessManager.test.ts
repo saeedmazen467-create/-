@@ -7,9 +7,14 @@ import type { BotEnvVarDoc, BotFileDoc } from '../src/types/hosting.ts';
 import {
   autoDetectStartCommand,
   buildIsolatedBotEnv,
+  detectCrashRecoveryAction,
+  detectInstallFailureAction,
   extractMissingModuleName,
   getBotWorkDir,
+  getMissingNodeDependencies,
   isSafeBotRelativePath,
+  isSafeStartCommand,
+  isValidNpmPackageName,
   materializeBotFiles,
   resolveStartSpec,
 } from './botProcessManager.ts';
@@ -21,6 +26,56 @@ test('extractMissingModuleName handles regular, scoped, and skips local/unsafe p
   assert.equal(extractMissingModuleName("Error: Cannot find module './config.json'"), null);
   assert.equal(extractMissingModuleName("Error: Cannot find module 'node:fs'"), null);
   assert.equal(extractMissingModuleName("Error: Cannot find module 'evil; rm -rf /'"), null);
+});
+
+test('detectInstallFailureAction returns approval proposal for @distube/yt-dlp postinstall crash', () => {
+  const sampleErr = `npm error path C:\\bots\\abc\\node_modules\\@distube\\yt-dlp\\script\\download.js\nnpm error Node.js v26.14.0\ncommand failed`;
+  const proposal = detectInstallFailureAction(sampleErr, 'normal', 'C:\\bots\\abc');
+  assert.ok(proposal);
+  assert.equal(proposal.type, 'npm_install_ignore_scripts');
+  assert.equal(proposal.commandPreview, 'npm install --no-audit --no-fund --legacy-peer-deps --ignore-scripts');
+  assert.equal(proposal.riskLevel, 'low');
+  assert.ok(proposal.whatWillHappenAr.length >= 2);
+});
+
+test('detectInstallFailureAction proposes force on ERESOLVE after ignore_scripts fails', () => {
+  const proposal = detectInstallFailureAction('npm ERR! ERESOLVE unable to resolve dependency tree', 'ignore_scripts', '/tmp/bot');
+  assert.ok(proposal);
+  assert.equal(proposal.type, 'npm_install_force');
+  assert.equal(proposal.riskLevel, 'medium');
+});
+
+test('detectCrashRecoveryAction returns install proposal only for valid missing npm modules', () => {
+  const proposal = detectCrashRecoveryAction("Error: Cannot find module 'ffmpeg-static'", 'nodejs20', '/tmp/bot');
+  assert.ok(proposal);
+  assert.equal(proposal.type, 'install_missing_package');
+  assert.equal(proposal.payload.targetPackage, 'ffmpeg-static');
+  assert.equal(detectCrashRecoveryAction("Error: Cannot find module './config.json'", 'nodejs20', '/tmp/bot'), null);
+  assert.equal(detectCrashRecoveryAction("Error: Cannot find module 'discord.py'", 'python312', '/tmp/bot'), null);
+});
+
+test('getMissingNodeDependencies supports scoped packages', () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'q1host-deps-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpBase, 'package.json'),
+      JSON.stringify({ dependencies: { 'discord.js': '^14.0.0', '@distube/yt-dlp': '^2.0.0' } }),
+      'utf8',
+    );
+    fs.mkdirSync(path.join(tmpBase, 'node_modules', 'discord.js'), { recursive: true });
+    assert.deepEqual(getMissingNodeDependencies(tmpBase, 'nodejs20'), ['@distube/yt-dlp']);
+    fs.mkdirSync(path.join(tmpBase, 'node_modules', '@distube', 'yt-dlp'), { recursive: true });
+    assert.deepEqual(getMissingNodeDependencies(tmpBase, 'nodejs20'), []);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('package and start command validators reject shell injection', () => {
+  assert.equal(isValidNpmPackageName('@distube/yt-dlp'), true);
+  assert.equal(isValidNpmPackageName('ffmpeg-static && whoami'), false);
+  assert.equal(isSafeStartCommand('node index.js'), true);
+  assert.equal(isSafeStartCommand('node index.js && del /f *'), false);
 });
 
 test('autoDetectStartCommand reads package.json, start.bat, or falls back to index.js', () => {

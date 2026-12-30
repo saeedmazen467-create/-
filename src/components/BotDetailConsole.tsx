@@ -45,6 +45,7 @@ import type {
   DiscordBotDoc,
   FileLanguage,
   LogLevel,
+  PendingBotAction,
 } from '../types/hosting';
 import {
   detectLanguageFromPath,
@@ -73,12 +74,14 @@ import {
 } from '../utils/codeTools';
 import {
   appendBotLogApi,
+  applyBotActionApi,
   clearBotLogsApi,
   deleteBotApi,
   deleteBotEnvApi,
   deleteBotFileApi,
   diagnoseBotAiApi,
   fetchBotWorkspace,
+  rejectBotActionApi,
   saveBotEnvApi,
   saveBotFileApi,
   scanBotTokensApi,
@@ -189,6 +192,9 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
   const [aiAppliedMsg, setAiAppliedMsg] = useState<string | null>(null);
   const [detectedTokens, setDetectedTokens] = useState<DetectedTokenLocation[]>([]);
   const [scanLoading, setScanLoading] = useState(false);
+  const [pendingAction, setPendingAction] = useState<PendingBotAction | null>(null);
+  const [botWorkDir, setBotWorkDir] = useState('');
+  const [actionBusy, setActionBusy] = useState(false);
 
   const isPython = bot.runtime === 'python312';
 
@@ -227,6 +233,8 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
         setPerms(ws.myPermissions || FULL_PERMS);
         setIsBotOwnerOrAdmin(Boolean(ws.isBotOwnerOrAdmin));
         setDetectedTokens(ws.detectedTokens || []);
+        setPendingAction(ws.pendingAction || null);
+        if (ws.botWorkDir) setBotWorkDir(ws.botWorkDir);
       } catch (err) {
         if (active) {
           setEditorNotice({
@@ -248,15 +256,22 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
     }
   }, [logs.length, activeTab]);
 
-  // Poll live stdout/stderr logs and real uptime while the bot process is active
+  // Poll live stdout/stderr logs, pending approvals, and real uptime while active or after crash
   useEffect(() => {
-    if (bot.status !== 'online' && bot.status !== 'starting') return;
+    const shouldPoll =
+      bot.status === 'online' ||
+      bot.status === 'starting' ||
+      (bot.status === 'error' && !pendingAction);
+    if (!shouldPoll) return;
     let cancelled = false;
+    const intervalMs = bot.status === 'error' ? 4000 : 3000;
     const timer = setInterval(async () => {
       try {
         const ws = await fetchBotWorkspace(bot.id);
         if (cancelled) return;
         setLogs(ws.logs);
+        setPendingAction(ws.pendingAction || null);
+        if (ws.botWorkDir) setBotWorkDir(ws.botWorkDir);
         if (
           ws.bot.status !== bot.status ||
           ws.bot.uptimeSeconds !== bot.uptimeSeconds
@@ -266,12 +281,12 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
       } catch {
         // ignore transient polling failures
       }
-    }, 3000);
+    }, intervalMs);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [bot.id, bot.status, bot.uptimeSeconds, onBotUpdated]);
+  }, [bot.id, bot.status, bot.uptimeSeconds, pendingAction, onBotUpdated]);
 
   const selectedFile = files.find((f) => f.id === selectedFileId) || null;
   const inviteUrl = buildDiscordInviteUrl(sClientId);
@@ -326,6 +341,8 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
           : `[WAITING] ${bot.startCommand} — لم يتم العثور على توكن في .env أو داخل ملفات البوت.`;
         const res = await updateBotPowerApi(bot.id, 'online', msg, 'start');
         setLogs(res.logs);
+        setPendingAction(res.pendingAction || null);
+        if (res.botWorkDir) setBotWorkDir(res.botWorkDir);
         onBotUpdated?.(res.bot);
         setStartupWarning(res.startupWarning || null);
       } else if (action === 'restart') {
@@ -336,11 +353,14 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
           'restart',
         );
         setLogs(res.logs);
+        setPendingAction(res.pendingAction || null);
+        if (res.botWorkDir) setBotWorkDir(res.botWorkDir);
         onBotUpdated?.(res.bot);
         setStartupWarning(res.startupWarning || null);
       } else {
         const res = await updateBotPowerApi(bot.id, 'offline', '[STOPPED] تم إيقاف اللوحة بأمان (SIGTERM).', 'stop');
         setLogs(res.logs);
+        setPendingAction(null);
         onBotUpdated?.(res.bot);
         setStartupWarning(null);
       }
@@ -362,6 +382,9 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
     try {
       const res = await diagnoseBotAiApi(bot.id, note || startupWarning || '');
       setAiDiagnosis(res.diagnosis);
+      if (res.pendingAction !== undefined) {
+        setPendingAction(res.pendingAction || null);
+      }
       if (res.diagnosis.detectedTokens) {
         setDetectedTokens(res.diagnosis.detectedTokens);
       }
@@ -369,6 +392,43 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
       setAiError(err instanceof Error ? err.message : 'تعذر تحليل المشكلة بالذكاء الاصطناعي.');
     } finally {
       setAiLoading(false);
+    }
+  };
+
+  const handleApprovePendingAction = async () => {
+    if (!pendingAction) return;
+    setActionBusy(true);
+    setAiError(null);
+    setAiAppliedMsg(null);
+    setActiveTab('console');
+    try {
+      const res = await applyBotActionApi(bot.id, pendingAction.id);
+      setFiles(res.files);
+      setLogs(res.logs);
+      setPendingAction(res.pendingAction || null);
+      setAiDiagnosis(null);
+      setStartupWarning(null);
+      onBotUpdated?.(res.bot);
+      setAiAppliedMsg(`تمت الموافقة وتنفيذ الإجراء: ${pendingAction.titleAr}`);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'تعذر تنفيذ الإجراء الموافق عليه.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleRejectPendingAction = async () => {
+    setActionBusy(true);
+    setAiError(null);
+    try {
+      const res = await rejectBotActionApi(bot.id);
+      setLogs(res.logs);
+      setPendingAction(null);
+      setAiAppliedMsg('تم رفض الإجراء المقترح — لم يتم تعديل أو تشغيل أي أمر.');
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'تعذر رفض الإجراء.');
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -905,8 +965,100 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
 
       {/* Main Tab Body */}
       <div className="p-4 lg:p-6 space-y-4">
+        {/* Global Pending Approval Card (visible from any tab so user never misses it!) */}
+        {pendingAction && (
+          <div className="bg-[#0E172A] border border-blue-500/45 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <ShieldCheck className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold text-white">
+                      بانتظار موافقتك قبل تنفيذ أي إجراء: {pendingAction.titleAr}
+                    </span>
+                    <span
+                      className={`text-[10px] font-medium px-2 py-0.5 rounded border ${
+                        pendingAction.riskLevel === 'medium'
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                          : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      }`}
+                    >
+                      {pendingAction.riskLevel === 'medium' ? 'خطورة متوسطة' : 'خطورة منخفضة'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-300">{pendingAction.problemAr}</p>
+                </div>
+              </div>
+              <span className="text-[11px] text-blue-300 shrink-0">
+                {pendingAction.source === 'ai_gemini' ? 'تشخيص الذكاء الاصطناعي' : 'رصد تلقائي للأخطاء'}
+              </span>
+            </div>
+
+            <div className="bg-[#070A0F] border border-[#1E2534] rounded-lg p-3 space-y-2 text-xs">
+              <div>
+                <p className="text-[11px] text-slate-400 mb-1">الإجراء / الأمر الذي سيتم تنفيذه:</p>
+                <pre
+                  dir="ltr"
+                  className="font-mono text-[11px] text-emerald-300 bg-[#0B1019] border border-[#1D2636] rounded px-2.5 py-2 overflow-x-auto text-left whitespace-pre-wrap break-all"
+                >
+                  {pendingAction.commandPreview}
+                </pre>
+              </div>
+              <p className="text-slate-300">
+                <span className="text-slate-500">سبب الاقتراح: </span>
+                {pendingAction.reasonAr}
+              </p>
+              {pendingAction.whatWillHappenAr.length > 0 && (
+                <div className="pt-1 space-y-1">
+                  <p className="text-[11px] font-semibold text-blue-300">ماذا سيحدث عند الموافقة؟</p>
+                  <ul className="list-disc list-inside space-y-0.5 text-slate-200 text-[11px]">
+                    {pendingAction.whatWillHappenAr.map((line, i) => (
+                      <li key={i}>{line}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {pendingAction.riskNoteAr && (
+                <p className="text-[11px] text-amber-200/90 pt-1">
+                  <span className="font-semibold">ملاحظة: </span>
+                  {pendingAction.riskNoteAr}
+                </p>
+              )}
+              {botWorkDir && pendingAction.type !== 'update_start_command' && pendingAction.type !== 'apply_code_fix' && (
+                <p className="text-[11px] text-slate-400 pt-1 border-t border-[#1D2636]">
+                  ملاحظة: مجلد تشغيل البوت على الخادم هو{' '}
+                  <span dir="ltr" className="font-mono text-slate-300 break-all">
+                    {botWorkDir}
+                  </span>
+                  {' '}— إذا كان لديك مجلد <span dir="ltr" className="font-mono">node_modules</span> جاهز على السيرفر يمكنك ربطه أو نسخه هناك لتخطي التثبيت.
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => void handleRejectPendingAction()}
+                className="px-4 py-2 rounded-lg border border-[#2A3447] hover:bg-[#1A2233] text-slate-300 hover:text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+              >
+                رفض وعدم التنفيذ
+              </button>
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => void handleApprovePendingAction()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>{actionBusy ? 'جاري التنفيذ...' : 'موافقة وتنفيذ'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Global Startup Warning Banner with one-click AI Fix */}
-        {(startupWarning || bot.status === 'error') && (
+        {!pendingAction && (startupWarning || bot.status === 'error') && (
           <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-start gap-2.5 min-w-0 flex-1">
               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
@@ -1551,6 +1703,16 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
                               <li key={idx}>{s}</li>
                             ))}
                           </ol>
+                        )}
+                        {aiDiagnosis.whatWillHappenAr && aiDiagnosis.whatWillHappenAr.length > 0 && (
+                          <div className="pt-2 border-t border-[#1E2534] space-y-1">
+                            <p className="text-[11px] font-semibold text-blue-300">ماذا سيحدث عند الموافقة على الحل؟</p>
+                            <ul className="list-disc list-inside space-y-0.5 text-slate-200 text-[11px]">
+                              {aiDiagnosis.whatWillHappenAr.map((w, idx) => (
+                                <li key={idx}>{w}</li>
+                              ))}
+                            </ul>
+                          </div>
                         )}
                       </div>
 

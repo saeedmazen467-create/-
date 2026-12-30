@@ -155,10 +155,40 @@ export interface DetectedTokenLocation {
   envVarRef?: string;
 }
 
+export type BotRecoveryActionType =
+  | 'npm_install_ignore_scripts'
+  | 'npm_install_force'
+  | 'install_missing_package'
+  | 'update_start_command'
+  | 'apply_code_fix'
+  | 'none';
+
+export interface PendingBotAction {
+  id: string;
+  type: Exclude<BotRecoveryActionType, 'none'>;
+  source: 'auto_detector' | 'ai_gemini';
+  titleAr: string;
+  problemAr: string;
+  reasonAr: string;
+  commandPreview: string;
+  whatWillHappenAr: string[];
+  riskLevel: 'low' | 'medium';
+  riskNoteAr: string;
+  payload: {
+    targetPackage?: string;
+    suggestedStartCommand?: string;
+    targetFilePath?: string;
+    fixedContent?: string;
+  };
+  botWorkDir?: string;
+  createdAtMs: number;
+}
+
 export interface AiDiagnosisResponse {
   summary: string;
   rootCause: string;
   steps: string[];
+  whatWillHappenAr?: string[];
   suggestedFix: {
     hasCodeFix: boolean;
     targetFilePath: string;
@@ -166,6 +196,7 @@ export interface AiDiagnosisResponse {
     fixedContent: string;
     suggestedStartCommand?: string;
   };
+  proposedAction?: PendingBotAction | null;
   detectedTokens?: DetectedTokenLocation[];
   analyzedAtMs: number;
 }
