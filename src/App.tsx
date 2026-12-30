@@ -56,8 +56,35 @@ function AppContent() {
     }
   }, []);
 
+  const [billingBanner, setBillingBanner] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+
   useEffect(() => {
-    void refreshAuth(false);
+    const params = new URLSearchParams(window.location.search);
+    const billingStatus = params.get('billing');
+    const order = params.get('order') || '';
+    if (billingStatus === 'paid') {
+      setBillingBanner({
+        type: 'ok',
+        text: `تم تأكيد الدفع وتفعيل اشتراكك بنجاح${order ? ` (رقم الطلب: ${order})` : ''}.`,
+      });
+      void refreshAuth(true);
+      window.history.replaceState({}, '', window.location.pathname);
+    } else if (billingStatus === 'pending') {
+      setBillingBanner({
+        type: 'warn',
+        text: `طلبك قيد تأكيد الدفع${order ? ` (رقم الطلب: ${order})` : ''}. سيتم التفعيل فور تأكيد البوابة.`,
+      });
+      void refreshAuth(true);
+      window.history.replaceState({}, '', window.location.pathname);
+    } else if (billingStatus === 'cancelled') {
+      setBillingBanner({
+        type: 'warn',
+        text: `تم إلغاء عملية الدفع${order ? ` للطلب ${order}` : ''}. يمكنك المحاولة مجدداً بأي وقت.`,
+      });
+      window.history.replaceState({}, '', window.location.pathname);
+    } else {
+      void refreshAuth(false);
+    }
     void refreshPlans();
   }, [refreshAuth, refreshPlans]);
 
@@ -184,16 +211,36 @@ function AppContent() {
 
   if (!user || !showApp) {
     return (
-      <LandingPage
-        user={user}
-        plans={plans}
-        authLoading={!authReady}
+      <>
+        {billingBanner && (
+          <div
+            className={`fixed bottom-4 left-4 right-4 sm:right-auto sm:max-w-md z-50 px-4 py-3 rounded-xl border text-xs font-medium shadow-2xl flex items-center justify-between gap-3 ${
+              billingBanner.type === 'ok'
+                ? 'bg-[#0F1B1A] border-emerald-500/40 text-emerald-300'
+                : 'bg-[#1F1A10] border-amber-500/40 text-amber-200'
+            }`}
+          >
+            <span>{billingBanner.text}</span>
+            <button
+              type="button"
+              onClick={() => setBillingBanner(null)}
+              className="text-slate-400 hover:text-white cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+        <LandingPage
+          user={user}
+          plans={plans}
+          authLoading={!authReady}
         signingIn={signingIn}
         authError={authError}
         onSignIn={handleSignIn}
-        onEnterApp={() => setShowApp(true)}
-        onSelectPlanIntent={handleSelectPlanIntent}
-      />
+          onEnterApp={() => setShowApp(true)}
+          onSelectPlanIntent={handleSelectPlanIntent}
+        />
+      </>
     );
   }
 
@@ -217,20 +264,40 @@ function AppContent() {
   }
 
   return (
-    <DashboardShell
-      user={user}
-      plans={plans}
-      onPlansChanged={setPlans}
-      subscription={subscription}
-      isOwner={isOwner}
-      isAdmin={isAdmin}
-      onRefreshAuth={() => refreshAuth(true)}
-      onSignOut={handleSignOut}
-      onBackHome={() => {
-        setShowApp(false);
-        void refreshPlans();
-      }}
-    />
+    <>
+      {billingBanner && (
+        <div
+          className={`fixed bottom-4 left-4 right-4 sm:right-auto sm:max-w-md z-50 px-4 py-3 rounded-xl border text-xs font-medium shadow-2xl flex items-center justify-between gap-3 ${
+            billingBanner.type === 'ok'
+              ? 'bg-[#0F1B1A] border-emerald-500/40 text-emerald-300'
+              : 'bg-[#1F1A10] border-amber-500/40 text-amber-200'
+          }`}
+        >
+          <span>{billingBanner.text}</span>
+          <button
+            type="button"
+            onClick={() => setBillingBanner(null)}
+            className="text-slate-400 hover:text-white cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+      <DashboardShell
+        user={user}
+        plans={plans}
+        onPlansChanged={setPlans}
+        subscription={subscription}
+        isOwner={isOwner}
+        isAdmin={isAdmin}
+        onRefreshAuth={() => refreshAuth(true)}
+        onSignOut={handleSignOut}
+        onBackHome={() => {
+          setShowApp(false);
+          void refreshPlans();
+        }}
+      />
+    </>
   );
 }
 

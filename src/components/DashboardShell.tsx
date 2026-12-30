@@ -4,6 +4,8 @@ import {
   Archive,
   ArrowLeftRight,
   ArrowRight,
+  CreditCard,
+  ExternalLink,
   Gauge,
   KeyRound,
   LayoutGrid,
@@ -11,6 +13,7 @@ import {
   Menu,
   Play,
   Plus,
+  Receipt,
   Search,
   Server,
   Shield,
@@ -20,6 +23,7 @@ import {
 } from 'lucide-react';
 import JSZip from 'jszip';
 import type {
+  BillingStatusResponse,
   BotRuntime,
   BotStatus,
   BotTemplate,
@@ -45,7 +49,9 @@ import {
 import { TEMPLATE_STORE_ITEMS, type TemplateStoreItem } from '../utils/codeTools';
 import {
   bulkBotsPowerApi,
+  createBillingCheckoutApi,
   createBotApi,
+  fetchBillingStatusApi,
   fetchMyBots,
   redeemCodeApi,
   transferBotOwnershipApi,
@@ -106,6 +112,11 @@ export function DashboardShell({
   const [transferErr, setTransferErr] = useState<string | null>(null);
   const [hubOkNotice, setHubOkNotice] = useState<string | null>(null);
 
+  // Billing & automated renewal / prorated upgrade state
+  const [billing, setBilling] = useState<BillingStatusResponse | null>(null);
+  const [billingBusyKey, setBillingBusyKey] = useState<string | null>(null);
+  const [billingNotice, setBillingNotice] = useState<{ type: 'ok' | 'err'; text: string; invoiceUrl?: string } | null>(null);
+
   const reloadBots = async () => {
     try {
       const res = await fetchMyBots();
@@ -115,9 +126,53 @@ export function DashboardShell({
     }
   };
 
+  const reloadBilling = async () => {
+    try {
+      const res = await fetchBillingStatusApi();
+      setBilling(res);
+    } catch {
+      // ignore gracefully
+    }
+  };
+
   useEffect(() => {
     void reloadBots();
+    void reloadBilling();
   }, [user.discordId]);
+
+  useEffect(() => {
+    if (view === 'quotas') {
+      void reloadBilling();
+    }
+  }, [view]);
+
+  const handleBillingCheckout = async (
+    key: string,
+    payload: { planId: 'starter' | 'pro' | 'enterprise'; billingCycle: 'monthly' | 'quarterly' | 'yearly'; type: 'renew' | 'upgrade' },
+  ) => {
+    setBillingNotice(null);
+    setBillingBusyKey(key);
+    try {
+      const res = await createBillingCheckoutApi(payload);
+      await reloadBilling();
+      if (res.checkoutUrl && /^https?:\/\//i.test(res.checkoutUrl)) {
+        window.location.href = res.checkoutUrl;
+        return;
+      }
+      setBillingNotice({
+        type: 'ok',
+        text: `تم إنشاء الفاتورة رقم ${res.invoice.orderNumber}. افتح الفاتورة أو فعّل بوابة الدفع في .env (Moyasar أو Stripe) للتحويل التلقائي لصفحة الدفع.`,
+        invoiceUrl: res.invoiceUrl,
+      });
+    } catch (err) {
+      setBillingNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر إنشاء رابط الدفع الآن.',
+      });
+    } finally {
+      setBillingBusyKey(null);
+    }
+  };
 
   const selectedBot = bots.find((b) => b.id === selectedBotId) || null;
   const onlineCount = bots.filter((b) => b.status === 'online').length;
@@ -269,7 +324,7 @@ export function DashboardShell({
     ...(canUseTemplates
       ? [{ id: 'templates' as const, label: 'متجر القوالب الجاهزة', icon: Store, count: TEMPLATE_STORE_ITEMS.length }]
       : []),
-    { id: 'quotas', label: 'الحصص والباقات', icon: Gauge },
+    { id: 'quotas', label: 'الاشتراك والفواتير', icon: CreditCard },
     ...(isAdmin ? [{ id: 'admin' as const, label: 'لوحة الإدارة', icon: Shield }] : []),
   ];
 
@@ -622,18 +677,75 @@ export function DashboardShell({
           ) : view === 'quotas' ? (
             <div className="space-y-6">
               <div>
-                <h1 className="text-2xl font-bold text-white tracking-tight">الحصص والباقات</h1>
-                <p className="text-sm text-slate-400 mt-1">حدود الموارد المتاحة في اشتراكك وتجديد المدة بكود تفعيل.</p>
+                <h1 className="text-2xl font-bold text-white tracking-tight">الاشتراك والفواتير والترقية</h1>
+                <p className="text-sm text-slate-400 mt-1">
+                  تابع مدة اشتراكك، سدد للشهر القادم، رقِّ باقتك بدفع فرق السعر فقط، أو استعرض فواتيرك.
+                </p>
               </div>
+
+              {billingNotice && (
+                <div
+                  className={`p-3.5 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-3 ${
+                    billingNotice.type === 'ok'
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-red-500/10 border-red-500/30 text-red-300'
+                  }`}
+                >
+                  <span>{billingNotice.text}</span>
+                  <div className="flex items-center gap-2">
+                    {billingNotice.invoiceUrl && (
+                      <a
+                        href={billingNotice.invoiceUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>فتح الفاتورة</span>
+                      </a>
+                    )}
+                    <button type="button" onClick={() => setBillingNotice(null)} className="cursor-pointer">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 <div className="lg:col-span-7 bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-5">
-                  <div className="flex items-center justify-between pb-4 border-b border-[#1E2534]">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#1E2534]">
                     <div>
                       <p className="text-xs text-slate-400">باقتك الحالية</p>
                       <h2 className="text-xl font-bold text-white mt-0.5">{planName}</h2>
+                      {subscription?.lastOrderNumber && (
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          آخر طلب: <span className="font-mono text-slate-300" dir="ltr">{subscription.lastOrderNumber}</span>
+                        </p>
+                      )}
                     </div>
-                    <span className="text-xs font-medium text-emerald-400">نشط ومفعّل</span>
+                    <div className="text-left">
+                      <span
+                        className={`text-xs font-semibold ${
+                          isAdmin && !subscription
+                            ? 'text-blue-400'
+                            : remainingDays <= 0
+                              ? 'text-red-400'
+                              : remainingDays <= 3
+                                ? 'text-amber-400'
+                                : 'text-emerald-400'
+                        }`}
+                      >
+                        {isAdmin && !subscription
+                          ? 'صلاحية كاملة'
+                          : remainingDays <= 0
+                            ? 'منتهي'
+                            : remainingDays <= 3
+                              ? `ينتهي قريباً (${remainingDays} ${remainingDays === 1 ? 'يوم' : 'أيام'})`
+                              : `نشط (${remainingDays} يوم متبقٍ)`}
+                      </span>
+                    </div>
                   </div>
+
                   <div className="space-y-4">
                     <div>
                       <div className="flex justify-between text-xs mb-1.5">
@@ -644,7 +756,7 @@ export function DashboardShell({
                         <div className="h-full bg-blue-600" style={{ width: `${Math.min(100, (bots.length / Math.max(1, maxBots)) * 100)}%` }} />
                       </div>
                     </div>
-                    <div className="pt-2 flex items-center justify-between text-xs border-t border-[#1E2534]">
+                    <div className="pt-2 flex flex-wrap items-center justify-between gap-3 text-xs border-t border-[#1E2534]">
                       <span className="text-slate-400">النسخ الاحتياطي</span>
                       <span className="text-slate-100 font-medium">
                         {subscription
@@ -652,6 +764,44 @@ export function DashboardShell({
                           : 'يومي تلقائي'}
                       </span>
                     </div>
+                    {subscription && (
+                      <div className="pt-3 border-t border-[#1E2534] flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="button"
+                          disabled={billingBusyKey === 'renew'}
+                          onClick={() =>
+                            void handleBillingCheckout('renew', {
+                              planId: subscription.planId,
+                              billingCycle: 'monthly',
+                              type: 'renew',
+                            })
+                          }
+                          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold text-white cursor-pointer disabled:opacity-50 ${
+                            remainingDays <= 3
+                              ? 'bg-amber-600 hover:bg-amber-500'
+                              : 'bg-[#16A34A] hover:bg-[#15803D]'
+                          }`}
+                        >
+                          <CreditCard className="w-4 h-4" />
+                          <span>
+                            {billingBusyKey === 'renew'
+                              ? 'جاري تجهيز رابط السداد...'
+                              : 'سداد وتجديد الشهر القادم'}
+                          </span>
+                        </button>
+                        {billing?.invoices[0]?.invoiceUrl && (
+                          <a
+                            href={billing.invoices[0].invoiceUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#171E2B] hover:bg-[#1E2738] border border-[#2A3548] text-xs font-medium text-slate-200"
+                          >
+                            <Receipt className="w-3.5 h-3.5" />
+                            <span>آخر فاتورة</span>
+                          </a>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -684,6 +834,140 @@ export function DashboardShell({
                   </form>
                 </div>
               </div>
+
+              {/* Prorated Plan Upgrade (pay ONLY the price difference) */}
+              {billing && billing.upgradeOptions.length > 0 && (
+                <section className="space-y-3">
+                  <div>
+                    <h2 className="text-base font-bold text-white">تغيير / ترقية الباقة (ادفع فرق السعر فقط)</h2>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      يتم خصم قيمة الأيام المتبقية من باقتك الحالية تلقائياً وتدفع الفرق فقط.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {billing.upgradeOptions.map((opt) => {
+                      const sym = opt.currency === 'SAR' ? 'ر.س' : '$';
+                      const key = `upgrade-${opt.planId}`;
+                      return (
+                        <div
+                          key={opt.planId}
+                          className="bg-[#11151E] border border-blue-500/30 rounded-xl p-5 flex flex-col justify-between gap-4"
+                        >
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <h3 className="text-base font-bold text-white">ترقية إلى باقة {opt.nameAr}</h3>
+                              <span className="text-xs font-mono text-slate-400">{opt.maxBots} بوتات</span>
+                            </div>
+                            <p className="text-xs text-slate-400">
+                              السعر الأصلي: <span className="font-mono line-through" dir="ltr">{opt.fullPrice.toFixed(2)} {sym}</span>
+                              {' · '}
+                              خصم الأيام المتبقية: <span className="font-mono text-emerald-400" dir="ltr">-{opt.creditApplied.toFixed(2)} {sym}</span>
+                            </p>
+                            <p className="text-lg font-bold text-blue-400 font-mono" dir="ltr">
+                              {opt.payAmount.toFixed(2)} {sym}
+                              <span className="text-xs font-sans font-normal text-slate-400 mr-1.5">فرق السعر فقط</span>
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={billingBusyKey === key}
+                            onClick={() =>
+                              void handleBillingCheckout(key, {
+                                planId: opt.planId,
+                                billingCycle: 'monthly',
+                                type: 'upgrade',
+                              })
+                            }
+                            className="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            {billingBusyKey === key ? 'جاري تجهيز رابط الدفع...' : `ترقية الآن ودفع ${opt.payAmount.toFixed(2)} ${sym}`}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {/* Invoices & Order History */}
+              <section className="bg-[#11151E] border border-[#1E2534] rounded-xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-[#1E2534] flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold text-white">سجل الطلبات والفواتير ({billing?.invoices.length || 0})</h2>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs min-w-[600px]">
+                    <thead className="border-b border-[#1E2534] text-slate-400">
+                      <tr>
+                        <th className="text-right font-medium px-5 py-3">رقم الطلب</th>
+                        <th className="text-right font-medium px-4 py-3">النوع</th>
+                        <th className="text-right font-medium px-4 py-3">الباقة</th>
+                        <th className="text-right font-medium px-4 py-3">المبلغ</th>
+                        <th className="text-right font-medium px-4 py-3">الحالة</th>
+                        <th className="text-right font-medium px-5 py-3">الفاتورة</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#1E2534]">
+                      {!billing || billing.invoices.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="py-8 text-center text-slate-500">لا توجد فواتير مسجلة بعد.</td>
+                        </tr>
+                      ) : (
+                        billing.invoices.map((inv) => {
+                          const sym = inv.currency === 'SAR' ? 'ر.س' : '$';
+                          return (
+                            <tr key={inv.id}>
+                              <td className="px-5 py-3 font-mono text-slate-200" dir="ltr">{inv.orderNumber}</td>
+                              <td className="px-4 py-3 text-slate-300">
+                                {inv.type === 'upgrade' ? 'ترقية باقة' : inv.type === 'renew' ? 'تجديد' : 'اشتراك جديد'}
+                              </td>
+                              <td className="px-4 py-3 text-white font-medium">
+                                {plans.find((p) => p.id === inv.planId)?.nameAr || inv.planId}
+                              </td>
+                              <td className="px-4 py-3 font-mono text-slate-200" dir="ltr">
+                                {inv.displayAmount.toFixed(2)} {sym}
+                              </td>
+                              <td className="px-4 py-3">
+                                <span
+                                  className={
+                                    inv.status === 'paid'
+                                      ? 'text-emerald-400 font-medium'
+                                      : inv.status === 'failed'
+                                        ? 'text-red-400'
+                                        : 'text-amber-400'
+                                  }
+                                >
+                                  {inv.status === 'paid' ? 'مدفوعة' : inv.status === 'failed' ? 'فشل' : 'بانتظار السداد'}
+                                </span>
+                              </td>
+                              <td className="px-5 py-3">
+                                <div className="flex items-center gap-2">
+                                  <a
+                                    href={inv.invoiceUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                                  >
+                                    <ExternalLink className="w-3 h-3" />
+                                    <span>عرض</span>
+                                  </a>
+                                  {inv.status === 'pending' && inv.checkoutUrl && (
+                                    <a
+                                      href={inv.checkoutUrl}
+                                      className="text-emerald-400 hover:text-emerald-300 font-medium"
+                                    >
+                                      سداد الآن
+                                    </a>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
             </div>
           ) : (
             /* ================= MAIN HUB VIEW: لوحات البوتات المستضافة (Matches Screenshot 2) ================= */

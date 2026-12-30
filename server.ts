@@ -14,6 +14,8 @@ import type {
   AiChatMessage,
   AuthMeResponse,
   BillingCycle,
+  BillingInvoiceDoc,
+  BillingStatusResponse,
   BotCollaboratorDoc,
   BotCollaboratorPermissions,
   BotEnvVarDoc,
@@ -63,12 +65,48 @@ import {
   OWNER_DISCORD_ID,
 } from './src/utils/accessControl.ts';
 import {
+  appendTrackedHash,
+  DEVICE_COOKIE_MAX_AGE_MS,
+  DEVICE_COOKIE_NAME,
+  findActiveDeviceOrIpBan,
+  generateDeviceId,
+  hashBanIdentifier,
+  isValidDeviceId,
+  normalizeClientIp,
+  renderDeviceBannedHtml,
+} from './server/deviceBan.ts';
+import {
+  convertUsdToBillingAmount,
+  createInvoiceAccessToken,
+  createProviderCheckout,
+  getConfiguredPaymentProvider,
+  getPaymentCurrency,
+  renderInvoiceHtml,
+  verifyInvoiceAccessToken,
+  verifyProviderInvoicePaid,
+  verifySimpleSecretToken,
+  verifyStripeWebhookSignature,
+} from './server/paymentGateway.ts';
+import {
+  isDiscordDmConfigured,
+  sendExpiryReminderDm,
+  sendSubscriptionActivatedDm,
+  sendSubscriptionExpiredDm,
+} from './server/discordDm.ts';
+import {
+  calculateUpgradeDiff,
   canCreateBot,
   detectLanguageFromPath,
   generateActivationCode,
+  generateOrderNumber,
+  getCyclePrice,
   getDefaultStartCommand,
+  getDurationDaysForCycle,
+  getPlanTierRank,
+  getRemainingDays,
   getStarterFiles,
   getTimestampMillis,
+  isSubscriptionActive,
   normalizeActivationCode,
   PLAN_CATALOG,
   sanitizeIdSegment,
@@ -84,6 +122,7 @@ import {
   createSession,
   deleteSession,
   exportSessions,
+  getAppUrl,
   getRedirectUri,
   getSession,
   hydrateSessions,
@@ -106,16 +145,105 @@ const app = express();
 app.set('trust proxy', 1);
 const defaultJsonParser = express.json({ limit: '1mb' });
 const aiChatJsonParser = express.json({ limit: '12mb' });
+const webhookJsonParser = express.json({
+  limit: '1mb',
+  verify: (req, _res, buf) => {
+    (req as Request & { rawBody?: Buffer }).rawBody = buf;
+  },
+});
 app.use((req, res, next) => {
   if (req.method === 'POST' && /^\/api\/bots\/[^/]+\/ai-chat$/.test(req.path)) {
     return aiChatJsonParser(req, res, next);
+  }
+  if (req.method === 'POST' && req.path === '/api/payments/webhook') {
+    return webhookJsonParser(req, res, next);
   }
   return defaultJsonParser(req, res, next);
 });
 app.use(cookieParser());
 
 const db = loadDb();
+if (!db.userDevices) db.userDevices = {};
+if (!db.invoices) db.invoices = {};
 hydrateSessions(db.sessions);
+
+function getRequestDeviceContext(req: Request): { deviceId: string; deviceHash: string; ipHash: string; isNewCookie: boolean } {
+  const rawCookie = req.cookies?.[DEVICE_COOKIE_NAME] as unknown;
+  let deviceId = isValidDeviceId(rawCookie) ? rawCookie : '';
+  let isNewCookie = false;
+  if (!deviceId) {
+    deviceId = generateDeviceId();
+    isNewCookie = true;
+  }
+  const normalizedIp = normalizeClientIp(req.ip);
+  return {
+    deviceId,
+    deviceHash: hashBanIdentifier('device', deviceId),
+    ipHash: normalizedIp ? hashBanIdentifier('ip', normalizedIp) : '',
+    isNewCookie,
+  };
+}
+
+function recordUserDevice(discordId: string, deviceHash: string, ipHash: string): boolean {
+  if (!discordId || isOwnerDiscordId(discordId)) return false;
+  if (!db.userDevices) db.userDevices = {};
+  const existing = db.userDevices[discordId] || { deviceHashes: [], ipHashes: [] };
+  const prevDevLen = existing.deviceHashes.length;
+  const prevIpLen = existing.ipHashes.length;
+  const devChanged = Boolean(deviceHash && !existing.deviceHashes.includes(deviceHash));
+  const ipChanged = Boolean(ipHash && !existing.ipHashes.includes(ipHash));
+  if (!devChanged && !ipChanged) return false;
+  db.userDevices[discordId] = {
+    deviceHashes: deviceHash ? appendTrackedHash(existing.deviceHashes, deviceHash) : existing.deviceHashes,
+    ipHashes: ipHash ? appendTrackedHash(existing.ipHashes, ipHash) : existing.ipHashes,
+  };
+  return (
+    devChanged ||
+    ipChanged ||
+    db.userDevices[discordId].deviceHashes.length !== prevDevLen ||
+    db.userDevices[discordId].ipHashes.length !== prevIpLen
+  );
+}
+
+// Global Device + IP Ban Gate: blocks banned devices from opening pages, OAuth, or APIs
+// until the admin/owner unbans them. The owner session is always exempt to prevent self-lockout.
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const { deviceId, deviceHash, ipHash, isNewCookie } = getRequestDeviceContext(req);
+  if (isNewCookie) {
+    const secure = useSecureCookie();
+    res.cookie(DEVICE_COOKIE_NAME, deviceId, {
+      httpOnly: true,
+      secure,
+      sameSite: (secure ? 'none' : 'lax') as 'none' | 'lax',
+      path: '/',
+      maxAge: DEVICE_COOKIE_MAX_AGE_MS,
+    });
+  }
+
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const session = getSession(sid);
+  if (session && isOwnerDiscordId(session.discordId)) {
+    next();
+    return;
+  }
+
+  const match = findActiveDeviceOrIpBan(db.bans, deviceHash, ipHash);
+  if (match) {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.path.startsWith('/api/')) {
+      res.status(403).json({
+        error: 'تم حظر هذا الجهاز من الوصول إلى Q1 Host حتى يتم فك الحظر من الإدارة.',
+        deviceBanned: true,
+        reason: match.ban.reason,
+      });
+      return;
+    }
+    res.status(403).type('html').send(renderDeviceBannedHtml(match.ban.reason));
+    return;
+  }
+
+  next();
+});
 const pendingBotActions = new Map<string, PendingBotAction>();
 const aiChatHistories = new Map<string, AiChatMessage[]>();
 
@@ -202,16 +330,25 @@ function getBanRecord(discordId: string) {
   return db.bans.find((b) => b.discordId === discordId && b.active) || null;
 }
 
-function stopAllBotsForUser(discordId: string, reason: string) {
+async function stopAllBotsForUser(discordId: string, reason: string): Promise<void> {
   const now = Date.now();
+  const stopPromises: Promise<boolean>[] = [];
   for (const bot of Object.values(db.bots)) {
-    if (bot.ownerId === discordId && bot.status !== 'offline') {
-      bot.status = 'offline';
-      bot.pingMs = 0;
-      bot.uptimeSeconds = 0;
-      bot.updatedAt = now;
-      appendLogInternal(bot.id, 'system', reason);
+    if (bot.ownerId === discordId) {
+      const procInfo = getBotProcessInfo(bot.id);
+      if (bot.status !== 'offline' || procInfo.running) {
+        stopPromises.push(stopBotProcess(bot.id));
+        pendingBotActions.delete(bot.id);
+        bot.status = 'offline';
+        bot.pingMs = 0;
+        bot.uptimeSeconds = 0;
+        bot.updatedAt = now;
+        appendLogInternal(bot.id, 'system', reason);
+      }
     }
+  }
+  if (stopPromises.length > 0) {
+    await Promise.allSettled(stopPromises);
   }
 }
 
@@ -795,6 +932,23 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
     };
 
     db.users[me.id] = profile;
+    const { deviceHash, ipHash } = getRequestDeviceContext(req);
+    recordUserDevice(me.id, deviceHash, ipHash);
+
+    // If this Discord account is already banned, bind its current device/IP too and block login
+    if (isBannedUser(me.id, db.bans)) {
+      const activeBan = getBanRecord(me.id);
+      if (activeBan && !isOwnerDiscordId(me.id)) {
+        if (deviceHash) activeBan.deviceHashes = appendTrackedHash(activeBan.deviceHashes, deviceHash);
+        if (ipHash) activeBan.ipHashes = appendTrackedHash(activeBan.ipHashes, ipHash);
+      }
+      saveDb();
+      res.status(403).type('html').send(
+        renderDeviceBannedHtml(activeBan?.reason || 'تم حظر هذا الحساب والجهاز من قبل الإدارة.'),
+      );
+      return;
+    }
+
     const sessionId = createSession(me.id);
     saveDb();
 
@@ -812,6 +966,12 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 app.get('/api/auth/me', (req, res) => {
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const session = getSession(sid);
+  if (session) {
+    const { deviceHash, ipHash } = getRequestDeviceContext(req);
+    if (recordUserDevice(session.discordId, deviceHash, ipHash)) {
+      saveDb();
+    }
+  }
   res.json(buildAuthMePayload(session?.discordId || null));
 });
 
@@ -1253,6 +1413,24 @@ app.post('/api/bots/:botId/power', requireTrustedOrigin, requireAuth, requireBot
   const logMessage = typeof req.body?.logMessage === 'string' ? req.body.logMessage.slice(0, 500) : '';
   const now = Date.now();
   let startupWarning: string | null = status === 'online' ? detectStartupWarning(bot) : null;
+
+  if (
+    (action === 'start' || action === 'restart') &&
+    !ctx.isAdmin &&
+    !isSubscriptionActive(db.subscriptions[bot.ownerId])
+  ) {
+    await stopBotProcess(bot.id);
+    bot.status = 'offline';
+    bot.pingMs = 0;
+    bot.uptimeSeconds = 0;
+    bot.updatedAt = now;
+    saveDb();
+    res.status(402).json({
+      error: 'انتهى اشتراك صاحب البوت — يرجى السداد وتجديد الاشتراك لإعادة تشغيل البوت.',
+      subscriptionExpired: true,
+    });
+    return;
+  }
 
   if (status === 'offline' || action === 'stop') {
     const hadProc = await stopBotProcess(bot.id);
@@ -2239,10 +2417,16 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
     .map((b) => {
       const p = db.users[b.discordId];
       return {
-        ...b,
+        discordId: b.discordId,
+        reason: b.reason,
+        bannedBy: b.bannedBy,
+        bannedAtMs: b.bannedAtMs,
+        active: b.active,
         username: p?.username,
         globalName: p?.globalName,
         avatarUrl: p?.avatarUrl || formatDiscordAvatarUrl(b.discordId, null, '0'),
+        bannedDeviceCount: b.deviceHashes?.length || 0,
+        bannedIpCount: b.ipHashes?.length || 0,
       };
     });
 
@@ -2367,7 +2551,7 @@ app.post('/api/admin/subscriptions/:discordId/cancel', requireTrustedOrigin, req
   }
   existing.status = 'suspended';
   existing.updatedAt = Date.now();
-  stopAllBotsForUser(discordId, `[ADMIN] تم إيقاف البوت بسبب إلغاء الاشتراك من الإدارة (${req.authCtx!.user.username}).`);
+  void stopAllBotsForUser(discordId, `[ADMIN] تم إيقاف البوت بسبب إلغاء الاشتراك من الإدارة (${req.authCtx!.user.username}).`);
   saveDb();
   res.json({ subscription: existing });
 });
@@ -2388,6 +2572,12 @@ app.post('/api/admin/bans', requireTrustedOrigin, requireAuth, requireAdmin, (re
     res.status(403).json({ error: 'فقط المالك الأساسي يمكنه حظر عضو إدارة.' });
     return;
   }
+  // Collect all tracked device & IP hashes for this user (never lock out the banning admin's own active device/IP)
+  const adminCtx = getRequestDeviceContext(req);
+  const tracked = db.userDevices?.[discordId] || { deviceHashes: [], ipHashes: [] };
+  const deviceHashes = tracked.deviceHashes.filter((h) => h && h !== adminCtx.deviceHash);
+  const ipHashes = tracked.ipHashes.filter((h) => h && h !== adminCtx.ipHash);
+
   // Remove old ban entry if exists
   db.bans = db.bans.filter((b) => b.discordId !== discordId);
   const ban = {
@@ -2396,6 +2586,8 @@ app.post('/api/admin/bans', requireTrustedOrigin, requireAuth, requireAdmin, (re
     bannedBy: req.authCtx!.discordId,
     bannedAtMs: Date.now(),
     active: true,
+    deviceHashes,
+    ipHashes,
   };
   db.bans.push(ban);
 
@@ -2404,10 +2596,20 @@ app.post('/api/admin/bans', requireTrustedOrigin, requireAuth, requireAdmin, (re
     db.subscriptions[discordId].status = 'suspended';
     db.subscriptions[discordId].updatedAt = Date.now();
   }
-  stopAllBotsForUser(discordId, `[BANNED] تم إيقاف البوت قسرياً بسبب حظر الحساب (${ban.reason}).`);
+  void stopAllBotsForUser(discordId, `[BANNED] تم إيقاف البوت قسرياً بسبب حظر الحساب والجهاز (${ban.reason}).`);
   revokeUserSessions(discordId);
   saveDb();
-  res.status(201).json({ ban });
+  res.status(201).json({
+    ban: {
+      discordId: ban.discordId,
+      reason: ban.reason,
+      bannedBy: ban.bannedBy,
+      bannedAtMs: ban.bannedAtMs,
+      active: ban.active,
+      bannedDeviceCount: deviceHashes.length,
+      bannedIpCount: ipHashes.length,
+    },
+  });
 });
 
 app.delete('/api/admin/bans/:discordId', requireTrustedOrigin, requireAuth, requireAdmin, (req: AuthedRequest, res) => {
@@ -2800,6 +3002,495 @@ app.put('/api/admin/plans/:planId', requireTrustedOrigin, requireAuth, requireAd
   res.json({ plan: db.plans[planId], plans: ordered.map((id) => db.plans[id]) });
 });
 
+// ================= AUTOMATED BILLING, CHECKOUT, INVOICES & AUTO-EXPIRY =================
+
+function getInvoiceAbsoluteUrl(invoiceId: string): string {
+  const token = createInvoiceAccessToken(invoiceId);
+  return `${getAppUrl()}/api/invoices/${encodeURIComponent(invoiceId)}?t=${token}`;
+}
+
+function createBillingInvoiceRecord(params: {
+  userId: string;
+  planId: PlanId;
+  previousPlanId?: PlanId;
+  billingCycle: BillingCycle;
+  type: 'new' | 'renew' | 'upgrade';
+  usdAmount: number;
+  creditUsd?: number;
+  durationDays: number;
+}): BillingInvoiceDoc {
+  const currency = getPaymentCurrency();
+  const { displayAmount, amountCents } = convertUsdToBillingAmount(params.usdAmount, currency);
+  const creditApplied = params.creditUsd
+    ? convertUsdToBillingAmount(params.creditUsd, currency).displayAmount
+    : 0;
+  const user = db.users[params.userId];
+  const id = crypto.randomUUID();
+  const provider = getConfiguredPaymentProvider();
+  const invoice: BillingInvoiceDoc = {
+    id,
+    orderNumber: generateOrderNumber(),
+    userId: params.userId,
+    userDisplayName: user?.globalName || user?.username || params.userId,
+    userUsername: user?.username || params.userId,
+    planId: params.planId,
+    previousPlanId: params.previousPlanId,
+    billingCycle: params.billingCycle,
+    durationDays: params.durationDays,
+    type: params.type,
+    currency,
+    amountCents,
+    displayAmount,
+    creditApplied,
+    status: 'pending',
+    provider: provider || 'manual',
+    invoiceUrl: getInvoiceAbsoluteUrl(id),
+    createdAtMs: Date.now(),
+  };
+  if (!db.invoices) db.invoices = {};
+  db.invoices[id] = invoice;
+  return invoice;
+}
+
+async function fulfillPaidInvoice(invoice: BillingInvoiceDoc): Promise<SubscriptionDoc> {
+  if (invoice.status === 'paid' && db.subscriptions[invoice.userId]) {
+    return db.subscriptions[invoice.userId];
+  }
+  const now = Date.now();
+  const plan = db.plans[invoice.planId] || PLAN_CATALOG.starter;
+  const existing = db.subscriptions[invoice.userId];
+  const currentExpiresMs = existing ? getTimestampMillis(existing.expiresAt) || 0 : 0;
+
+  let newExpiresMs: number;
+  if (invoice.type === 'upgrade' && existing && currentExpiresMs > now) {
+    // Keep existing remaining expiry date when upgrading for the price difference
+    newExpiresMs = currentExpiresMs;
+  } else {
+    const baseMs = currentExpiresMs > now ? currentExpiresMs : now;
+    newExpiresMs = baseMs + invoice.durationDays * 24 * 60 * 60 * 1000;
+  }
+
+  const user = db.users[invoice.userId];
+  const updatedSub: SubscriptionDoc = {
+    userId: invoice.userId,
+    userEmail: user?.email || existing?.userEmail || '',
+    displayName: user?.globalName || user?.username || existing?.displayName || invoice.userId,
+    planId: plan.id,
+    status: 'active',
+    maxBots: plan.maxBots,
+    maxRamMb: plan.maxRamMb,
+    maxStorageMb: plan.maxStorageMb,
+    allowTemplates: existing?.allowTemplates ?? true,
+    activatedByCode: `ORDER:${invoice.orderNumber}`,
+    startsAt: existing && currentExpiresMs > now ? existing.startsAt || now : now,
+    expiresAt: newExpiresMs,
+    lastOrderNumber: invoice.orderNumber,
+    lastInvoiceId: invoice.id,
+    reminder3dSentForExpiresAt: undefined,
+    expiredDmSentForExpiresAt: undefined,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
+  db.subscriptions[invoice.userId] = updatedSub;
+
+  invoice.status = 'paid';
+  invoice.paidAtMs = now;
+  invoice.targetExpiresAtMs = newExpiresMs;
+  saveDb();
+
+  const dmRes = await sendSubscriptionActivatedDm({
+    invoice,
+    planNameAr: plan.nameAr,
+    invoiceAbsoluteUrl: getInvoiceAbsoluteUrl(invoice.id),
+    expiresAtMs: newExpiresMs,
+  });
+  if (dmRes.sent) {
+    invoice.dmSentAtMs = Date.now();
+    saveDb();
+  }
+  return updatedSub;
+}
+
+function buildUpgradeOptions(sub: SubscriptionDoc | null): BillingStatusResponse['upgradeOptions'] {
+  if (!sub || !isSubscriptionActive(sub)) return [];
+  const currentRank = getPlanTierRank(sub.planId);
+  const currentPlan = db.plans[sub.planId] || PLAN_CATALOG.starter;
+  const currency = getPaymentCurrency();
+  const ordered: PlanId[] = ['starter', 'pro', 'enterprise'];
+  return ordered
+    .filter((id) => getPlanTierRank(id) > currentRank)
+    .map((id) => {
+      const targetPlan = db.plans[id];
+      const diff = calculateUpgradeDiff(sub, currentPlan, targetPlan);
+      const fullConv = convertUsdToBillingAmount(diff.fullPrice, currency).displayAmount;
+      const creditConv = diff.creditApplied > 0 ? convertUsdToBillingAmount(diff.creditApplied, currency).displayAmount : 0;
+      const payConv = convertUsdToBillingAmount(diff.payAmount, currency).displayAmount;
+      return {
+        planId: id,
+        nameAr: targetPlan.nameAr,
+        fullPrice: fullConv,
+        creditApplied: creditConv,
+        payAmount: payConv,
+        currency,
+        maxBots: targetPlan.maxBots,
+        maxRamMb: targetPlan.maxRamMb,
+      };
+    });
+}
+
+app.get('/api/billing/me', requireAuth, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const sub = db.subscriptions[ctx.discordId] || null;
+  const invoices = Object.values(db.invoices || {})
+    .filter((inv) => inv.userId === ctx.discordId)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .slice(0, 40)
+    .map((inv) => ({ ...inv, invoiceUrl: getInvoiceAbsoluteUrl(inv.id) }));
+
+  const payload: BillingStatusResponse = {
+    gatewayConfigured: Boolean(getConfiguredPaymentProvider()),
+    gatewayProvider: getConfiguredPaymentProvider(),
+    currency: getPaymentCurrency(),
+    dmConfigured: isDiscordDmConfigured(),
+    subscription: sub,
+    remainingDays: getRemainingDays(sub),
+    upgradeOptions: buildUpgradeOptions(sub),
+    invoices,
+  };
+  res.json(payload);
+});
+
+app.post('/api/billing/checkout', requireTrustedOrigin, requireAuth, async (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const rawPlanId = String(req.body?.planId || 'starter') as PlanId;
+  if (!['starter', 'pro', 'enterprise'].includes(rawPlanId)) {
+    res.status(400).json({ error: 'الباقة المختارة غير صالحة.' });
+    return;
+  }
+  const billingCycle: BillingCycle = ['monthly', 'quarterly', 'yearly'].includes(req.body?.billingCycle)
+    ? req.body.billingCycle
+    : 'monthly';
+  const reqType: 'new' | 'renew' | 'upgrade' =
+    req.body?.type === 'renew' || req.body?.type === 'upgrade' ? req.body.type : 'new';
+
+  const currentSub = db.subscriptions[ctx.discordId] || null;
+  const targetPlan = db.plans[rawPlanId];
+  let usdAmount = getCyclePrice(targetPlan, billingCycle);
+  let creditUsd = 0;
+  let durationDays = getDurationDaysForCycle(billingCycle);
+  let finalType: 'new' | 'renew' | 'upgrade' = reqType;
+  let previousPlanId: PlanId | undefined;
+
+  if (reqType === 'upgrade') {
+    if (!currentSub || !isSubscriptionActive(currentSub)) {
+      res.status(400).json({ error: 'لا يوجد اشتراك نشط للترقية. اختر باقة جديدة بدلاً من ذلك.' });
+      return;
+    }
+    if (getPlanTierRank(rawPlanId) <= getPlanTierRank(currentSub.planId)) {
+      res.status(400).json({ error: 'يمكنك الترقية فقط إلى باقة أعلى من باقتك الحالية.' });
+      return;
+    }
+    const currentPlan = db.plans[currentSub.planId] || PLAN_CATALOG.starter;
+    const diff = calculateUpgradeDiff(currentSub, currentPlan, targetPlan);
+    usdAmount = diff.payAmount;
+    creditUsd = diff.creditApplied;
+    durationDays = diff.remainingDays;
+    previousPlanId = currentSub.planId;
+  } else if (currentSub && isSubscriptionActive(currentSub) && currentSub.planId === rawPlanId) {
+    finalType = 'renew';
+  }
+
+  const invoice = createBillingInvoiceRecord({
+    userId: ctx.discordId,
+    planId: rawPlanId,
+    previousPlanId,
+    billingCycle,
+    type: finalType,
+    usdAmount,
+    creditUsd,
+    durationDays,
+  });
+
+  const description =
+    finalType === 'upgrade'
+      ? `Q1 Host - ترقية إلى باقة ${targetPlan.nameAr} (${invoice.orderNumber})`
+      : finalType === 'renew'
+        ? `Q1 Host - تجديد باقة ${targetPlan.nameAr} (${durationDays} يوم) - ${invoice.orderNumber}`
+        : `Q1 Host - اشتراك باقة ${targetPlan.nameAr} (${durationDays} يوم) - ${invoice.orderNumber}`;
+
+  try {
+    const checkout = await createProviderCheckout({
+      invoice,
+      description,
+      appUrl: getAppUrl(),
+    });
+    if (checkout) {
+      invoice.provider = checkout.provider;
+      invoice.providerPaymentId = checkout.providerPaymentId;
+      invoice.checkoutUrl = checkout.checkoutUrl;
+    }
+    saveDb();
+    res.status(201).json({
+      invoice: { ...invoice, invoiceUrl: getInvoiceAbsoluteUrl(invoice.id) },
+      checkoutUrl: invoice.checkoutUrl || null,
+      invoiceUrl: getInvoiceAbsoluteUrl(invoice.id),
+      gatewayConfigured: Boolean(checkout),
+    });
+  } catch (err) {
+    invoice.status = 'failed';
+    saveDb();
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'تعذر إنشاء رابط الدفع من بوابة المتجر.',
+    });
+  }
+});
+
+// Printable standalone invoice page (ownership checked OR signed DM token)
+app.get('/api/invoices/:invoiceId', (req, res) => {
+  const invoice = (db.invoices || {})[req.params.invoiceId];
+  if (!invoice) {
+    res.status(404).type('html').send('<!doctype html><html lang="ar" dir="rtl"><body style="background:#070A0F;color:#fff;font-family:sans-serif;text-align:center;padding:60px;"><h1>الفاتورة غير موجودة</h1></body></html>');
+    return;
+  }
+  const token = typeof req.query.t === 'string' ? req.query.t : undefined;
+  const hasValidToken = verifyInvoiceAccessToken(invoice.id, token);
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const session = getSession(sid);
+  const isOwnerOrAdmin =
+    Boolean(session) &&
+    (session!.discordId === invoice.userId || isStaffOrOwner(session!.discordId, db.staff));
+
+  if (!hasValidToken && !isOwnerOrAdmin) {
+    res.status(403).type('html').send('<!doctype html><html lang="ar" dir="rtl"><body style="background:#070A0F;color:#fff;font-family:sans-serif;text-align:center;padding:60px;"><h1>غير مصرح بعرض هذه الفاتورة</h1></body></html>');
+    return;
+  }
+
+  const plan = db.plans[invoice.planId] || PLAN_CATALOG.starter;
+  const prevPlan = invoice.previousPlanId ? db.plans[invoice.previousPlanId] : undefined;
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('html').send(
+    renderInvoiceHtml({
+      invoice,
+      planNameAr: plan.nameAr,
+      previousPlanNameAr: prevPlan?.nameAr,
+      planSpec: plan,
+      appUrl: getAppUrl(),
+    }),
+  );
+});
+
+// Browser return handler after payment checkout — re-verifies directly with provider API
+app.get('/api/payments/verify', async (req, res) => {
+  const invoiceId = typeof req.query.invoice === 'string' ? req.query.invoice : '';
+  const token = typeof req.query.t === 'string' ? req.query.t : undefined;
+  const invoice = (db.invoices || {})[invoiceId];
+  if (!invoice || !verifyInvoiceAccessToken(invoice.id, token)) {
+    res.redirect(`${getAppUrl()}/?billing=invalid`);
+    return;
+  }
+  if (invoice.status === 'paid') {
+    res.redirect(`${getAppUrl()}/?billing=paid&order=${encodeURIComponent(invoice.orderNumber)}`);
+    return;
+  }
+  try {
+    const confirmed = await verifyProviderInvoicePaid(invoice);
+    if (confirmed) {
+      await fulfillPaidInvoice(invoice);
+      res.redirect(`${getAppUrl()}/?billing=paid&order=${encodeURIComponent(invoice.orderNumber)}`);
+      return;
+    }
+  } catch (err) {
+    console.error('Payment verify error:', err);
+  }
+  res.redirect(`${getAppUrl()}/?billing=pending&order=${encodeURIComponent(invoice.orderNumber)}`);
+});
+
+// Payment provider webhook (strictly authenticated with webhook secret / Stripe HMAC)
+app.post('/api/payments/webhook', async (req: Request & { rawBody?: Buffer }, res) => {
+  const webhookSecret = process.env['PAYMENT_WEBHOOK_SECRET']?.trim();
+  const provider = getConfiguredPaymentProvider();
+  if (!webhookSecret) {
+    res.status(503).json({ error: 'PAYMENT_WEBHOOK_SECRET not configured.' });
+    return;
+  }
+
+  let invoiceId = '';
+  if (provider === 'stripe' || req.headers['stripe-signature']) {
+    const sig = typeof req.headers['stripe-signature'] === 'string' ? req.headers['stripe-signature'] : undefined;
+    if (!req.rawBody || !verifyStripeWebhookSignature(req.rawBody, sig, webhookSecret)) {
+      res.status(401).json({ error: 'Invalid webhook signature.' });
+      return;
+    }
+    invoiceId = String(req.body?.data?.object?.metadata?.invoice_id || req.body?.data?.object?.client_reference_id || '');
+  } else {
+    const incomingSecret =
+      typeof req.body?.secret_token === 'string'
+        ? req.body.secret_token
+        : typeof req.headers['x-webhook-secret'] === 'string'
+          ? req.headers['x-webhook-secret']
+          : '';
+    if (!verifySimpleSecretToken(incomingSecret, webhookSecret)) {
+      res.status(401).json({ error: 'Invalid webhook secret.' });
+      return;
+    }
+    invoiceId = String(req.body?.data?.metadata?.invoice_id || req.body?.metadata?.invoice_id || '');
+  }
+
+  const invoice = (db.invoices || {})[invoiceId];
+  if (!invoice) {
+    res.json({ received: true });
+    return;
+  }
+
+  try {
+    const confirmed = await verifyProviderInvoicePaid(invoice);
+    if (confirmed) {
+      await fulfillPaidInvoice(invoice);
+    }
+  } catch (err) {
+    console.error('Webhook fulfillment error:', err);
+  }
+  res.json({ received: true });
+});
+
+// Admin list & manual mark-paid (for bank transfer / external Salla/Zid store orders)
+app.get('/api/admin/invoices', requireAuth, requireAdmin, (_req, res) => {
+  const invoices = Object.values(db.invoices || {})
+    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .slice(0, 100)
+    .map((inv) => ({ ...inv, invoiceUrl: getInvoiceAbsoluteUrl(inv.id) }));
+  res.json({ invoices });
+});
+
+app.post('/api/admin/invoices/:invoiceId/mark-paid', requireTrustedOrigin, requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  const invoice = (db.invoices || {})[req.params.invoiceId];
+  if (!invoice) {
+    res.status(404).json({ error: 'الفاتورة غير موجودة.' });
+    return;
+  }
+  invoice.provider = invoice.provider || 'manual';
+  const sub = await fulfillPaidInvoice(invoice);
+  res.json({
+    ok: true,
+    invoice: { ...invoice, invoiceUrl: getInvoiceAbsoluteUrl(invoice.id) },
+    subscription: sub,
+  });
+});
+
+// Automated 3-day expiry reminder DM + auto-stop bots when subscription expires
+let billingSweepRunning = false;
+async function runSubscriptionBillingSweep() {
+  if (billingSweepRunning) return;
+  billingSweepRunning = true;
+  try {
+    const now = Date.now();
+    const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
+    let changed = false;
+
+    for (const [userId, sub] of Object.entries(db.subscriptions)) {
+      if (isOwnerDiscordId(userId)) continue;
+      if (sub.status !== 'active') continue;
+      const expiresMs = getTimestampMillis(sub.expiresAt);
+      if (!expiresMs) continue;
+      const plan = db.plans[sub.planId] || PLAN_CATALOG.starter;
+
+      // 1) Expired: mark expired, actually kill every running bot process, send DM with renewal invoice
+      if (expiresMs <= now) {
+        sub.status = 'expired';
+        sub.updatedAt = now;
+        changed = true;
+        await stopAllBotsForUser(
+          userId,
+          `[EXPIRED] تم إيقاف البوت تلقائياً بسبب انتهاء مدة الاشتراك (${plan.nameAr}). يرجى السداد لإعادة التشغيل.`,
+        );
+        if (sub.expiredDmSentForExpiresAt !== expiresMs) {
+          let renewalInv = Object.values(db.invoices || {}).find(
+            (i) => i.userId === userId && i.planId === sub.planId && i.type === 'renew' && i.status === 'pending',
+          );
+          if (!renewalInv) {
+            renewalInv = createBillingInvoiceRecord({
+              userId,
+              planId: sub.planId,
+              billingCycle: 'monthly',
+              type: 'renew',
+              usdAmount: getCyclePrice(plan, 'monthly'),
+              durationDays: 30,
+            });
+            try {
+              const checkout = await createProviderCheckout({
+                invoice: renewalInv,
+                description: `Q1 Host - تجديد باقة ${plan.nameAr} (${renewalInv.orderNumber})`,
+                appUrl: getAppUrl(),
+              });
+              if (checkout) {
+                renewalInv.provider = checkout.provider;
+                renewalInv.providerPaymentId = checkout.providerPaymentId;
+                renewalInv.checkoutUrl = checkout.checkoutUrl;
+              }
+            } catch {
+              // Fall back to printable invoice link
+            }
+          }
+          await sendSubscriptionExpiredDm({
+            discordUserId: userId,
+            planNameAr: plan.nameAr,
+            invoice: renewalInv,
+            paymentOrInvoiceUrl: renewalInv.checkoutUrl || getInvoiceAbsoluteUrl(renewalInv.id),
+          });
+          sub.expiredDmSentForExpiresAt = expiresMs;
+        }
+        continue;
+      }
+
+      // 2) <= 3 days left: create renewal invoice + send Discord DM reminder once per cycle
+      if (expiresMs - now <= threeDaysMs && sub.reminder3dSentForExpiresAt !== expiresMs) {
+        const remainingDays = Math.max(1, Math.ceil((expiresMs - now) / (24 * 60 * 60 * 1000)));
+        let renewalInv = Object.values(db.invoices || {}).find(
+          (i) => i.userId === userId && i.planId === sub.planId && i.type === 'renew' && i.status === 'pending',
+        );
+        if (!renewalInv) {
+          renewalInv = createBillingInvoiceRecord({
+            userId,
+            planId: sub.planId,
+            billingCycle: 'monthly',
+            type: 'renew',
+            usdAmount: getCyclePrice(plan, 'monthly'),
+            durationDays: 30,
+          });
+          try {
+            const checkout = await createProviderCheckout({
+              invoice: renewalInv,
+              description: `Q1 Host - تجديد باقة ${plan.nameAr} (${renewalInv.orderNumber})`,
+              appUrl: getAppUrl(),
+            });
+            if (checkout) {
+              renewalInv.provider = checkout.provider;
+              renewalInv.providerPaymentId = checkout.providerPaymentId;
+              renewalInv.checkoutUrl = checkout.checkoutUrl;
+            }
+          } catch {
+            // Fall back to printable invoice link
+          }
+        }
+        await sendExpiryReminderDm({
+          discordUserId: userId,
+          planNameAr: plan.nameAr,
+          remainingDays,
+          invoice: renewalInv,
+          paymentOrInvoiceUrl: renewalInv.checkoutUrl || getInvoiceAbsoluteUrl(renewalInv.id),
+          expiresAtMs: expiresMs,
+        });
+        sub.reminder3dSentForExpiresAt = expiresMs;
+        changed = true;
+      }
+    }
+
+    if (changed) saveDb();
+  } finally {
+    billingSweepRunning = false;
+  }
+}
+
 // JSON error fallback for API routes
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'المسار غير موجود.' });
@@ -2824,6 +3515,8 @@ async function startServer() {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`Q1 Host full-stack server listening on http://0.0.0.0:${port}`);
+    setTimeout(() => void runSubscriptionBillingSweep(), 15_000);
+    setInterval(() => void runSubscriptionBillingSweep(), 10 * 60 * 1000);
   });
 }
 

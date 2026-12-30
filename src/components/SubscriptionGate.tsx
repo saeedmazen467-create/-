@@ -2,6 +2,8 @@ import { useState, type FormEvent } from 'react';
 import {
   CheckCircle2,
   Clock,
+  CreditCard,
+  ExternalLink,
   KeyRound,
   Lock,
   LogOut,
@@ -10,6 +12,7 @@ import {
 } from 'lucide-react';
 import type {
   BillingCycle,
+  BillingInvoiceDoc,
   DiscordUserProfile,
   PlanId,
   PlanSpec,
@@ -21,7 +24,11 @@ import {
   isValidActivationCodeFormat,
   normalizeActivationCode,
 } from '../utils/hostingLogic';
-import { redeemCodeApi, submitSubscriptionRequestApi } from '../services/apiClient';
+import {
+  createBillingCheckoutApi,
+  redeemCodeApi,
+  submitSubscriptionRequestApi,
+} from '../services/apiClient';
 
 interface SubscriptionGateProps {
   user: DiscordUserProfile;
@@ -51,9 +58,11 @@ export function SubscriptionGate({
   const [note, setNote] = useState('');
   const [submittingReq, setSubmittingReq] = useState(false);
   const [reqFeedback, setReqFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [createdInvoice, setCreatedInvoice] = useState<BillingInvoiceDoc | null>(null);
 
   const expiresMs = getTimestampMillis(subscription?.expiresAt);
-  const isExpired = Boolean(subscription && subscription.status === 'active' && expiresMs && expiresMs <= Date.now());
+  const isExpired = Boolean(subscription && expiresMs && expiresMs <= Date.now());
   const isSuspended = subscription?.status === 'suspended';
 
   const getPlanName = (planId: PlanId) => plans.find((p) => p.id === planId)?.nameAr || planId;
@@ -128,6 +137,35 @@ export function SubscriptionGate({
       });
     } finally {
       setSubmittingReq(false);
+    }
+  };
+
+  const handleInstantCheckout = async () => {
+    setReqFeedback(null);
+    setCreatedInvoice(null);
+    setCheckoutBusy(true);
+    try {
+      const res = await createBillingCheckoutApi({
+        planId: selectedPlan,
+        billingCycle,
+        type: isExpired ? 'renew' : 'new',
+      });
+      setCreatedInvoice(res.invoice);
+      if (res.checkoutUrl && /^https?:\/\//i.test(res.checkoutUrl)) {
+        window.location.href = res.checkoutUrl;
+        return;
+      }
+      setReqFeedback({
+        type: 'ok',
+        text: `تم إنشاء الطلب رقم ${res.invoice.orderNumber} والفاتورة بنجاح. فعّل مفتاح بوابة الدفع في .env (Moyasar أو Stripe) للتحويل التلقائي، أو افتح الفاتورة بالأسفل.`,
+      });
+    } catch (error) {
+      setReqFeedback({
+        type: 'err',
+        text: error instanceof Error ? error.message : 'تعذر إنشاء رابط الدفع الآن.',
+      });
+    } finally {
+      setCheckoutBusy(false);
     }
   };
 
@@ -332,13 +370,52 @@ export function SubscriptionGate({
                 </div>
               )}
 
-              <button
-                type="submit"
-                disabled={submittingReq}
-                className="inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-lg bg-[#171E2B] hover:bg-[#1E2738] border border-[#2A3548] disabled:opacity-60 text-white text-sm font-medium transition-colors cursor-pointer"
-              >
-                <span>{submittingReq ? 'جاري الإرسال...' : 'إرسال طلب الاشتراك'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  disabled={checkoutBusy}
+                  onClick={() => void handleInstantCheckout()}
+                  className="inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-lg bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
+                >
+                  <CreditCard className="w-4 h-4" />
+                  <span>
+                    {checkoutBusy
+                      ? 'جاري تجهيز رابط الدفع...'
+                      : isExpired
+                        ? 'سداد وتجديد الباقة الآن'
+                        : 'اشترك وادفع الآن'}
+                  </span>
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingReq}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#171E2B] hover:bg-[#1E2738] border border-[#2A3548] disabled:opacity-60 text-slate-200 text-sm font-medium transition-colors cursor-pointer"
+                >
+                  <span>{submittingReq ? 'جاري الإرسال...' : 'إرسال طلب يدوي للإدارة'}</span>
+                </button>
+              </div>
+
+              {createdInvoice && (
+                <div className="p-3.5 rounded-lg bg-[#0A0D12] border border-blue-500/35 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div>
+                    <p className="font-semibold text-white">
+                      رقم الطلب: <span className="font-mono text-blue-300" dir="ltr">{createdInvoice.orderNumber}</span>
+                    </p>
+                    <p className="text-slate-400 mt-0.5">
+                      المبلغ: <span className="font-mono text-emerald-300" dir="ltr">{createdInvoice.displayAmount.toFixed(2)} {createdInvoice.currency === 'SAR' ? 'ر.س' : '$'}</span>
+                    </p>
+                  </div>
+                  <a
+                    href={createdInvoice.invoiceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>عرض الفاتورة</span>
+                  </a>
+                </div>
+              )}
             </form>
           </section>
         </div>

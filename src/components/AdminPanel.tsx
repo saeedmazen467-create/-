@@ -27,6 +27,7 @@ import type {
   AdminBotWithOwner,
   AdminOverviewResponse,
   AdminUserSummary,
+  BillingInvoiceDoc,
   DiscordUserProfile,
   PlanId,
   PlanSpec,
@@ -47,8 +48,10 @@ import {
   adminDeleteBotApi,
   adminDeleteCodeApi,
   adminFetchAllBotsGuildsApi,
+  adminFetchInvoicesApi,
   adminGenerateCodeApi,
   adminInspectBotApi,
+  adminMarkInvoicePaidApi,
   adminReviewRequestApi,
   adminUnbanUserApi,
   fetchAdminOverview,
@@ -169,10 +172,22 @@ export function AdminPanel({
     }
   }, []);
 
+  const [adminInvoices, setAdminInvoices] = useState<BillingInvoiceDoc[]>([]);
+
+  const loadInvoices = useCallback(async () => {
+    try {
+      const res = await adminFetchInvoicesApi();
+      setAdminInvoices(res.invoices);
+    } catch {
+      // handled gracefully
+    }
+  }, []);
+
   useEffect(() => {
     void loadOverview();
     void loadGuilds(false);
-  }, [loadOverview, loadGuilds]);
+    void loadInvoices();
+  }, [loadOverview, loadGuilds, loadInvoices]);
 
   const showOk = (text: string) => setNotice({ type: 'ok', text });
   const showErr = (err: unknown, fallback: string) =>
@@ -1366,13 +1381,16 @@ export function AdminPanel({
                 className="w-full px-3 py-2 rounded-lg bg-[#070A0F] border border-[#283246] text-xs text-white"
               />
             </div>
+            <div className="md:col-span-12 text-[11px] text-slate-400">
+              عند الحظر يتم إيقاف جميع بوتات المستخدم، وحظر حسابه + <strong className="text-slate-200">جهازه وعنوان الشبكة (IP)</strong> من فتح الموقع حتى تفك الحظر.
+            </div>
             <button
               type="submit"
               disabled={busy}
               className="md:col-span-3 py-2 px-4 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Ban className="w-4 h-4" />
-              <span>حظر وإيقاف كل بوتاته</span>
+              <span>حظر الحساب والجهاز</span>
             </button>
           </form>
 
@@ -1396,6 +1414,11 @@ export function AdminPanel({
                       <p className="text-xs text-red-300">
                         {b.reason} · <span className="font-mono text-slate-400" dir="ltr">{b.discordId}</span>
                       </p>
+                      {(Number(b.bannedDeviceCount || 0) > 0 || Number(b.bannedIpCount || 0) > 0) && (
+                        <p className="text-[11px] text-amber-300/90 mt-0.5">
+                          حظر جهاز وشبكة فعّال ({b.bannedDeviceCount || 0} جهاز · {b.bannedIpCount || 0} شبكة)
+                        </p>
+                      )}
                     </div>
                   </div>
                   <button
@@ -1475,6 +1498,85 @@ export function AdminPanel({
                   );
                 })
               )}
+            </div>
+          </section>
+
+          <section className="bg-[#11151E] border border-[#1E2534] rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#1E2534] flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">الفواتير وطلبات الدفع الإلكتروني ({adminInvoices.length})</h2>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs min-w-[640px]">
+                <thead className="border-b border-[#1E2534] text-slate-400">
+                  <tr>
+                    <th className="text-right font-medium px-5 py-3">رقم الطلب</th>
+                    <th className="text-right font-medium px-4 py-3">العميل</th>
+                    <th className="text-right font-medium px-4 py-3">الباقة</th>
+                    <th className="text-right font-medium px-4 py-3">المبلغ</th>
+                    <th className="text-right font-medium px-4 py-3">الحالة</th>
+                    <th className="text-right font-medium px-5 py-3">إجراء</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E2534]">
+                  {adminInvoices.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-500">لا توجد فواتير بعد.</td>
+                    </tr>
+                  ) : (
+                    adminInvoices.map((inv) => {
+                      const sym = inv.currency === 'SAR' ? 'ر.س' : '$';
+                      return (
+                        <tr key={inv.id}>
+                          <td className="px-5 py-3 font-mono text-slate-200" dir="ltr">{inv.orderNumber}</td>
+                          <td className="px-4 py-3 text-white">{inv.userDisplayName || inv.userUsername}</td>
+                          <td className="px-4 py-3 text-slate-300">{getPlanName(inv.planId)}</td>
+                          <td className="px-4 py-3 font-mono text-slate-200" dir="ltr">{inv.displayAmount.toFixed(2)} {sym}</td>
+                          <td className="px-4 py-3">
+                            <span className={inv.status === 'paid' ? 'text-emerald-400 font-medium' : inv.status === 'failed' ? 'text-red-400' : 'text-amber-400'}>
+                              {inv.status === 'paid' ? 'مدفوعة ومفعّلة' : inv.status === 'failed' ? 'فشل' : 'بانتظار السداد'}
+                            </span>
+                          </td>
+                          <td className="px-5 py-3">
+                            <div className="flex items-center gap-2">
+                              <a
+                                href={inv.invoiceUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>الفاتورة</span>
+                              </a>
+                              {inv.status === 'pending' && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      await adminMarkInvoicePaidApi(inv.id);
+                                      showOk(`تم تأكيد دفع الطلب ${inv.orderNumber} وتفعيل الاشتراك وإرسال رسالة ديسكورد.`);
+                                      await loadInvoices();
+                                      await loadOverview();
+                                    } catch (err) {
+                                      showErr(err, 'تعذر تأكيد الدفع.');
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium cursor-pointer disabled:opacity-50"
+                                >
+                                  تأكيد الدفع وتفعيل
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
             </div>
           </section>
 

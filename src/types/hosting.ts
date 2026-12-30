@@ -67,6 +67,11 @@ export interface BanRecordDoc {
   username?: string;
   globalName?: string;
   avatarUrl?: string;
+  /** Server-only SHA-256 hashes (stripped from API responses). */
+  deviceHashes?: string[];
+  ipHashes?: string[];
+  bannedDeviceCount?: number;
+  bannedIpCount?: number;
 }
 
 export interface SubscriptionDoc {
@@ -82,8 +87,64 @@ export interface SubscriptionDoc {
   activatedByCode: string;
   startsAt?: number | { toMillis: () => number; seconds: number } | Date | null;
   expiresAt?: number | { toMillis: () => number; seconds: number } | Date | null;
+  lastOrderNumber?: string;
+  lastInvoiceId?: string;
+  reminder3dSentForExpiresAt?: number;
+  expiredDmSentForExpiresAt?: number;
   createdAt?: number | unknown;
   updatedAt?: number | unknown;
+}
+
+export type PaymentProviderName = 'moyasar' | 'stripe';
+export type InvoiceType = 'new' | 'renew' | 'upgrade';
+export type InvoiceStatus = 'pending' | 'paid' | 'failed' | 'expired';
+
+export interface BillingInvoiceDoc {
+  id: string;
+  orderNumber: string;
+  userId: string;
+  userDisplayName: string;
+  userUsername: string;
+  planId: PlanId;
+  previousPlanId?: PlanId;
+  billingCycle: BillingCycle;
+  durationDays: number;
+  type: InvoiceType;
+  currency: 'USD' | 'SAR';
+  amountCents: number;
+  displayAmount: number;
+  creditApplied: number;
+  status: InvoiceStatus;
+  provider: PaymentProviderName | 'manual';
+  providerPaymentId?: string;
+  checkoutUrl?: string;
+  invoiceUrl: string;
+  dmSentAtMs?: number;
+  createdAtMs: number;
+  paidAtMs?: number;
+  targetExpiresAtMs?: number;
+}
+
+export interface UpgradeOption {
+  planId: PlanId;
+  nameAr: string;
+  fullPrice: number;
+  creditApplied: number;
+  payAmount: number;
+  currency: 'USD' | 'SAR';
+  maxBots: number;
+  maxRamMb: number;
+}
+
+export interface BillingStatusResponse {
+  gatewayConfigured: boolean;
+  gatewayProvider: PaymentProviderName | null;
+  currency: 'USD' | 'SAR';
+  dmConfigured: boolean;
+  subscription: SubscriptionDoc | null;
+  remainingDays: number;
+  upgradeOptions: UpgradeOption[];
+  invoices: BillingInvoiceDoc[];
 }
 
 export interface SubscriptionRequestDoc {

@@ -6,6 +6,8 @@ import type {
   AiDiagnosisResponse,
   AuthMeResponse,
   BillingCycle,
+  BillingInvoiceDoc,
+  BillingStatusResponse,
   BotCollaboratorDoc,
   BotCollaboratorPermissions,
   BotEnvVarDoc,
@@ -490,4 +492,36 @@ export function adminGenerateCodeApi(payload: {
 
 export function adminDeleteCodeApi(code: string): Promise<{ ok: boolean }> {
   return apiRequest(`/api/admin/codes/${encodeURIComponent(code)}`, { method: 'DELETE' });
+}
+
+export function fetchBillingStatusApi(): Promise<BillingStatusResponse> {
+  return apiRequest('/api/billing/me');
+}
+
+export function createBillingCheckoutApi(payload: {
+  planId: PlanId;
+  billingCycle: BillingCycle;
+  type: 'new' | 'renew' | 'upgrade';
+}): Promise<{
+  invoice: BillingInvoiceDoc;
+  checkoutUrl: string | null;
+  invoiceUrl: string;
+  gatewayConfigured: boolean;
+}> {
+  return apiRequest('/api/billing/checkout', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function adminFetchInvoicesApi(): Promise<{ invoices: BillingInvoiceDoc[] }> {
+  return apiRequest('/api/admin/invoices');
+}
+
+export function adminMarkInvoicePaidApi(
+  invoiceId: string,
+): Promise<{ ok: boolean; invoice: BillingInvoiceDoc; subscription: SubscriptionDoc }> {
+  return apiRequest(`/api/admin/invoices/${encodeURIComponent(invoiceId)}/mark-paid`, {
+    method: 'POST',
+  });
 }

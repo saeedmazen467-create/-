@@ -129,6 +129,72 @@ export function getDurationDaysForCycle(cycle: BillingCycle): number {
   return 30;
 }
 
+export function getPlanTierRank(planId: PlanId): number {
+  if (planId === 'enterprise') return 3;
+  if (planId === 'pro') return 2;
+  return 1;
+}
+
+export function getCyclePrice(plan: PlanSpec, cycle: BillingCycle): number {
+  const monthly = Math.max(0, Number(plan.priceMonthlyUsd) || 0);
+  if (cycle === 'yearly') {
+    const yearly = Number(plan.priceYearlyUsd);
+    return Number.isFinite(yearly) && yearly > 0 ? yearly : Math.round(monthly * 10 * 100) / 100;
+  }
+  if (cycle === 'quarterly') {
+    return Math.round(monthly * 3 * 100) / 100;
+  }
+  return Math.round(monthly * 100) / 100;
+}
+
+/**
+ * Calculates the prorated price difference when upgrading from an active lower-tier
+ * subscription to a higher-tier plan. The user only pays for the difference on their
+ * remaining days (minimum $1 so payment gateways always accept the charge).
+ */
+export function calculateUpgradeDiff(
+  sub: SubscriptionDoc | null | undefined,
+  currentPlan: PlanSpec,
+  targetPlan: PlanSpec,
+  nowMs: number = Date.now(),
+): { remainingDays: number; fullPrice: number; creditApplied: number; payAmount: number } {
+  const remainingDays = getRemainingDays(sub, nowMs);
+  const fullPrice = Math.max(0, Number(targetPlan.priceMonthlyUsd) || 0);
+  if (remainingDays <= 0 || !isSubscriptionActive(sub, nowMs)) {
+    return {
+      remainingDays: 0,
+      fullPrice,
+      creditApplied: 0,
+      payAmount: fullPrice,
+    };
+  }
+  const currentDaily = (Number(currentPlan.priceMonthlyUsd) || 0) / 30;
+  const targetDaily = fullPrice / 30;
+  const cappedDays = Math.min(remainingDays, 365);
+  const creditApplied = Math.round(currentDaily * cappedDays * 100) / 100;
+  const rawDiff = Math.round((targetDaily - currentDaily) * cappedDays * 100) / 100;
+  const payAmount = Math.max(1, Math.min(fullPrice * Math.max(1, Math.ceil(cappedDays / 30)), rawDiff));
+  return {
+    remainingDays,
+    fullPrice,
+    creditApplied: Math.round(Math.min(creditApplied, fullPrice) * 100) / 100,
+    payAmount: Math.round(payAmount * 100) / 100,
+  };
+}
+
+export function generateOrderNumber(nowMs: number = Date.now()): string {
+  const d = new Date(nowMs);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  for (let i = 0; i < 4; i += 1) {
+    suffix += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `Q1-${yyyy}${mm}${dd}-${suffix}`;
+}
+
 export function formatRamMb(mb: number): string {
   if (!Number.isFinite(mb) || mb <= 0) return '0 MB';
   if (mb >= 1024) {

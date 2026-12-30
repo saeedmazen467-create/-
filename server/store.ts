@@ -3,6 +3,7 @@ import path from 'node:path';
 import type {
   ActivationCodeDoc,
   BanRecordDoc,
+  BillingInvoiceDoc,
   BotEnvVarDoc,
   BotFileDoc,
   BotLogDoc,
@@ -30,6 +31,8 @@ export interface ServerDatabase {
   botEnvVars: Record<string, BotEnvVarDoc[]>;
   botLogs: Record<string, BotLogDoc[]>;
   sessions?: Record<string, SessionEntry>;
+  userDevices?: Record<string, { deviceHashes: string[]; ipHashes: string[] }>;
+  invoices?: Record<string, BillingInvoiceDoc>;
 }
 
 const DATA_DIR = path.resolve('data');
@@ -57,6 +60,8 @@ function createEmptyDb(): ServerDatabase {
     botEnvVars: {},
     botLogs: {},
     sessions: {},
+    userDevices: {},
+    invoices: {},
   };
 }
 
