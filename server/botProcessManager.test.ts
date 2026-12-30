@@ -5,12 +5,43 @@ import path from 'node:path';
 import test from 'node:test';
 import type { BotEnvVarDoc, BotFileDoc } from '../src/types/hosting.ts';
 import {
+  autoDetectStartCommand,
   buildIsolatedBotEnv,
   getBotWorkDir,
   isSafeBotRelativePath,
   materializeBotFiles,
   resolveStartSpec,
 } from './botProcessManager.ts';
+
+test('autoDetectStartCommand reads package.json, start.bat, or falls back to index.js', () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'q1host-auto-'));
+  try {
+    fs.writeFileSync(path.join(tmpBase, 'index.js'), 'console.log(1);', 'utf8');
+    const fromFallback = autoDetectStartCommand('nodejs20', 'node missing.js', tmpBase);
+    assert.equal(fromFallback.autoDetected, true);
+    assert.equal(fromFallback.command, 'node index.js');
+
+    fs.writeFileSync(
+      path.join(tmpBase, 'package.json'),
+      JSON.stringify({ scripts: { start: 'node index.js' } }),
+      'utf8',
+    );
+    const fromPkg = autoDetectStartCommand('nodejs20', 'npm start', tmpBase);
+    assert.equal(fromPkg.command, 'npm start');
+
+    const tmpBat = fs.mkdtempSync(path.join(os.tmpdir(), 'q1host-bat-'));
+    try {
+      fs.writeFileSync(path.join(tmpBat, 'start.bat'), '@echo off\nnode index.js\npause\n', 'utf8');
+      const fromBat = autoDetectStartCommand('nodejs20', '', tmpBat);
+      assert.equal(fromBat.autoDetected, true);
+      assert.equal(fromBat.command, 'node index.js');
+    } finally {
+      fs.rmSync(tmpBat, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
 
 test('isSafeBotRelativePath blocks traversal, absolute paths, and node_modules', () => {
   assert.equal(isSafeBotRelativePath('config.json'), true);

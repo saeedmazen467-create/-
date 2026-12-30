@@ -524,8 +524,40 @@ async function launchRealBot(bot: DiscordBotDoc): Promise<{ started: boolean; er
           appendLogInternal(
             target.id,
             'error',
-            `[CRASH] توقف البوت بسبب خطأ (exit code: ${code ?? 'unknown'}${signal ? `, signal: ${signal}` : ''}). اضغط "تشخيص بالذكاء الاصطناعي" لتحليل السبب واقتراح حل.`,
+            `[CRASH] توقف البوت بسبب خطأ (exit code: ${code ?? 'unknown'}${signal ? `, signal: ${signal}` : ''}).`,
           );
+          if (process.env['GEMINI_API_KEY']) {
+            const currentFiles = db.botFiles[target.id] || [];
+            const currentEnvs = db.botEnvVars[target.id] || [];
+            const currentDetected = getSafeDetectedTokens(currentFiles);
+            const currentResolved = resolvePrimaryBotToken(currentEnvs, currentFiles);
+            void diagnoseBotIssue({
+              botName: target.name,
+              runtime: target.runtime,
+              startCommand: target.startCommand,
+              hasToken: Boolean(currentResolved.token),
+              envKeys: currentEnvs.map((e) => e.key),
+              files: currentFiles,
+              logs: db.botLogs[target.id] || [],
+              detectedTokens: currentDetected,
+              userNote: `توقف البوت أثناء التشغيل برمز خروج ${code ?? 'unknown'}`,
+            })
+              .then((diag) => {
+                if (!db.bots[target.id]) return;
+                appendLogInternal(target.id, 'system', `[AI AUTO-CHECK] ${diag.summary} — السبب: ${diag.rootCause}`);
+                if (diag.suggestedFix.suggestedStartCommand) {
+                  appendLogInternal(
+                    target.id,
+                    'system',
+                    `[AI START CMD] أمر التشغيل المقترح: ${diag.suggestedFix.suggestedStartCommand}`,
+                  );
+                }
+                saveDb();
+              })
+              .catch(() => {
+                // Keep real crash log clean if Gemini API is unavailable
+              });
+          }
         }
         target.updatedAt = Date.now();
         saveDb();

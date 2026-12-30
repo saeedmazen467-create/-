@@ -161,6 +161,104 @@ function splitSimpleArgs(cmd: string): string[] {
   return args;
 }
 
+function entryFileExists(cmd: string, botDir: string): boolean {
+  const m = cmd.match(/([^\s'"]+\.(?:js|mjs|cjs|ts|py))/i);
+  if (!m) return false;
+  return fs.existsSync(path.join(botDir, m[1]));
+}
+
+export function autoDetectStartCommand(
+  runtime: BotRuntime,
+  rawStartCommand: string,
+  botDir: string,
+): { command: string; autoDetected: boolean; reason?: string } {
+  const trimmed = (rawStartCommand || '').trim();
+
+  // 1) If rawStartCommand is npm start / npm run <x> and package.json has that script & file exists, keep it
+  const pkgPath = path.join(botDir, 'package.json');
+  let pkgStartScript = '';
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        main?: string;
+        scripts?: Record<string, string>;
+      };
+      if (typeof pkg.scripts?.start === 'string' && pkg.scripts.start.trim()) {
+        pkgStartScript = pkg.scripts.start.trim();
+      }
+      if (/^npm(?:\.cmd)?\s+start$/i.test(trimmed) && pkgStartScript) {
+        return { command: trimmed, autoDetected: false };
+      }
+      if (trimmed && entryFileExists(trimmed, botDir)) {
+        return { command: trimmed, autoDetected: false };
+      }
+      if (pkgStartScript && !UNSAFE_CMD_CHARS.test(pkgStartScript)) {
+        return {
+          command: pkgStartScript,
+          autoDetected: true,
+          reason: `من package.json (scripts.start: ${pkgStartScript})`,
+        };
+      }
+      if (typeof pkg.main === 'string' && pkg.main.trim() && fs.existsSync(path.join(botDir, pkg.main.trim()))) {
+        const guessed = `node ${pkg.main.trim()}`;
+        return {
+          command: guessed,
+          autoDetected: true,
+          reason: `من package.json (main: ${pkg.main.trim()})`,
+        };
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+
+  if (trimmed && entryFileExists(trimmed, botDir)) {
+    return { command: trimmed, autoDetected: false };
+  }
+
+  // 2) Check start.bat if uploaded
+  const batPath = path.join(botDir, 'start.bat');
+  if (fs.existsSync(batPath)) {
+    try {
+      const lines = fs.readFileSync(batPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        const clean = line.trim();
+        if (/^(node|npm|python|python3|bun)\s+/i.test(clean) && !UNSAFE_CMD_CHARS.test(clean)) {
+          return {
+            command: clean,
+            autoDetected: true,
+            reason: `من ملف start.bat (${clean})`,
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 3) Fallback to common entry files
+  const candidates =
+    runtime === 'python312'
+      ? ['main.py', 'bot.py', 'app.py', 'index.py']
+      : runtime === 'bun1'
+        ? ['index.ts', 'bot.ts', 'main.ts', 'index.js', 'bot.js']
+        : ['index.js', 'bot.js', 'main.js', 'app.js', 'server.js', 'index.mjs'];
+
+  for (const file of candidates) {
+    if (fs.existsSync(path.join(botDir, file))) {
+      const prefix = runtime === 'python312' ? 'python' : runtime === 'bun1' ? 'bun run' : 'node';
+      const guessed = `${prefix} ${file}`;
+      return {
+        command: guessed,
+        autoDetected: true,
+        reason: `اكتشاف تلقائي لملف التشغيل (${file})`,
+      };
+    }
+  }
+
+  return { command: trimmed || (runtime === 'python312' ? 'python main.py' : 'node index.js'), autoDetected: false };
+}
+
 export function resolveStartSpec(
   runtime: BotRuntime,
   rawStartCommand: string,
@@ -383,8 +481,13 @@ export async function startBotProcess(params: StartBotProcessParams): Promise<{
   await stopBotProcess(bot.id);
 
   const { botDir, writtenCount } = materializeBotFiles(bot.id, files, envVars);
-  const spec = resolveStartSpec(bot.runtime, bot.startCommand, botDir);
+  const detected = autoDetectStartCommand(bot.runtime, bot.startCommand, botDir);
+  if (detected.autoDetected && detected.reason) {
+    onLog('system', `[AUTO-START] تم تحديد طريقة التشغيل تلقائياً: ${detected.reason}`);
+  }
+  const spec = resolveStartSpec(bot.runtime, detected.command, botDir);
   const env = buildIsolatedBotEnv(envVars, resolvedPrimaryToken);
+  env['PYTHONIOENCODING'] = 'utf-8';
 
   onLog('system', `[RUNNER] تم تجهيز ${writtenCount} ملف في مجلد البوت.`);
 
