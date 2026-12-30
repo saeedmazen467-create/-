@@ -10,14 +10,40 @@ import {
   detectCrashRecoveryAction,
   detectInstallFailureAction,
   extractMissingModuleName,
+  getBotDirectorySummary,
   getBotWorkDir,
   getMissingNodeDependencies,
   isSafeBotRelativePath,
+  isSafeBotShellCommand,
   isSafeStartCommand,
   isValidNpmPackageName,
   materializeBotFiles,
   resolveStartSpec,
 } from './botProcessManager.ts';
+
+test('isSafeBotShellCommand allows safe bot commands and blocks destructive/escape commands', () => {
+  assert.equal(isSafeBotShellCommand('npm install --no-audit --legacy-peer-deps --ignore-scripts').ok, true);
+  assert.equal(isSafeBotShellCommand('node fix-ytdlp.js').ok, true);
+  assert.equal(isSafeBotShellCommand('npm ls --depth=0').ok, true);
+  assert.equal(isSafeBotShellCommand('dir').ok, true);
+  assert.equal(isSafeBotShellCommand('rm -rf /').ok, false);
+  assert.equal(isSafeBotShellCommand('node index.js && del /s /q *').ok, false);
+  assert.equal(isSafeBotShellCommand('powershell -Command Get-Process').ok, false);
+  assert.equal(isSafeBotShellCommand('type C:\\Windows\\win.ini').ok, false);
+  assert.equal(isSafeBotShellCommand('cat ../secret.env').ok, false);
+});
+
+test('getBotDirectorySummary reports disk files and node_modules status', () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'q1host-sum-'));
+  try {
+    fs.writeFileSync(path.join(tmpBase, 'package.json'), JSON.stringify({ dependencies: { 'discord.js': '^14.0.0' } }), 'utf8');
+    const summary = getBotDirectorySummary(tmpBase, 'nodejs20');
+    assert.match(summary, /node_modules present: NO/);
+    assert.match(summary, /discord\.js/);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
 
 test('extractMissingModuleName handles regular, scoped, and skips local/unsafe paths', () => {
   assert.equal(extractMissingModuleName("Error: Cannot find module 'discord.js'"), 'discord.js');

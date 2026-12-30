@@ -18,11 +18,13 @@ import {
   History,
   KeyRound,
   Lock,
+  MessageSquare,
   Package,
   Play,
   Plus,
   RotateCw,
   Search,
+  Send,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -34,6 +36,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiChatMessage,
   AiDiagnosisResponse,
   BotCollaboratorDoc,
   BotCollaboratorPermissions,
@@ -75,16 +78,19 @@ import {
 import {
   appendBotLogApi,
   applyBotActionApi,
+  clearBotAiChatApi,
   clearBotLogsApi,
   deleteBotApi,
   deleteBotEnvApi,
   deleteBotFileApi,
   diagnoseBotAiApi,
+  fetchBotAiChatApi,
   fetchBotWorkspace,
   rejectBotActionApi,
   saveBotEnvApi,
   saveBotFileApi,
   scanBotTokensApi,
+  sendBotAiChatApi,
   transferBotOwnershipApi,
   updateBotPowerApi,
   updateBotSettingsApi,
@@ -107,7 +113,7 @@ const FULL_PERMS: BotCollaboratorPermissions = {
   canEditSettings: true,
 };
 
-type IdeTab = 'console' | 'files' | 'database' | 'backups' | 'packages' | 'security' | 'settings';
+type IdeTab = 'console' | 'ai_chat' | 'files' | 'database' | 'backups' | 'packages' | 'security' | 'settings';
 
 interface BotDetailConsoleProps {
   bot: DiscordBotDoc;
@@ -196,6 +202,13 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
   const [botWorkDir, setBotWorkDir] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
 
+  // Interactive AI Chat Engineer state
+  const [chatMessages, setChatMessages] = useState<AiChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState('');
+  const [chatSending, setChatSending] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
   const isPython = bot.runtime === 'python312';
 
   useEffect(() => {
@@ -235,6 +248,13 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
         setDetectedTokens(ws.detectedTokens || []);
         setPendingAction(ws.pendingAction || null);
         if (ws.botWorkDir) setBotWorkDir(ws.botWorkDir);
+        void fetchBotAiChatApi(bot.id)
+          .then((chatRes) => {
+            if (!active) return;
+            setChatMessages(chatRes.messages || []);
+            if (chatRes.botWorkDir) setBotWorkDir(chatRes.botWorkDir);
+          })
+          .catch(() => {});
       } catch (err) {
         if (active) {
           setEditorNotice({
@@ -254,7 +274,10 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
     if (activeTab === 'console') {
       consoleEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [logs.length, activeTab]);
+    if (activeTab === 'ai_chat') {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [logs.length, chatMessages.length, activeTab]);
 
   // Poll live stdout/stderr logs, pending approvals, and real uptime while active or after crash
   useEffect(() => {
@@ -399,19 +422,23 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
     if (!pendingAction) return;
     setActionBusy(true);
     setAiError(null);
+    setChatError(null);
     setAiAppliedMsg(null);
-    setActiveTab('console');
     try {
       const res = await applyBotActionApi(bot.id, pendingAction.id);
       setFiles(res.files);
+      if (res.envVars) setEnvVars(res.envVars);
       setLogs(res.logs);
+      if (res.chatMessages) setChatMessages(res.chatMessages);
       setPendingAction(res.pendingAction || null);
       setAiDiagnosis(null);
       setStartupWarning(null);
       onBotUpdated?.(res.bot);
       setAiAppliedMsg(`تمت الموافقة وتنفيذ الإجراء: ${pendingAction.titleAr}`);
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'تعذر تنفيذ الإجراء الموافق عليه.');
+      const msg = err instanceof Error ? err.message : 'تعذر تنفيذ الإجراء الموافق عليه.';
+      setAiError(msg);
+      setChatError(msg);
     } finally {
       setActionBusy(false);
     }
@@ -420,15 +447,45 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
   const handleRejectPendingAction = async () => {
     setActionBusy(true);
     setAiError(null);
+    setChatError(null);
     try {
       const res = await rejectBotActionApi(bot.id);
       setLogs(res.logs);
+      if (res.chatMessages) setChatMessages(res.chatMessages);
       setPendingAction(null);
       setAiAppliedMsg('تم رفض الإجراء المقترح — لم يتم تعديل أو تشغيل أي أمر.');
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'تعذر رفض الإجراء.');
+      const msg = err instanceof Error ? err.message : 'تعذر رفض الإجراء.';
+      setAiError(msg);
+      setChatError(msg);
     } finally {
       setActionBusy(false);
+    }
+  };
+
+  const handleSendChatMessage = async (presetText?: string) => {
+    const text = (presetText ?? chatInput).trim();
+    if (!text || chatSending) return;
+    setChatSending(true);
+    setChatError(null);
+    if (!presetText) setChatInput('');
+    setActiveTab('ai_chat');
+    // Optimistically show user message
+    const optimisticId = `tmp-${Date.now()}`;
+    setChatMessages((prev) => [
+      ...prev,
+      { id: optimisticId, role: 'user', content: text, timestampMs: Date.now() },
+    ]);
+    try {
+      const res = await sendBotAiChatApi(bot.id, text);
+      setChatMessages(res.messages);
+      setPendingAction(res.pendingAction || null);
+      if (res.logs?.length) setLogs(res.logs);
+    } catch (err) {
+      setChatMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+      setChatError(err instanceof Error ? err.message : 'تعذر إرسال الرسالة للذكاء الاصطناعي.');
+    } finally {
+      setChatSending(false);
     }
   };
 
@@ -863,6 +920,7 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
 
   const tabs: { id: IdeTab; label: string; icon: typeof Terminal }[] = [
     { id: 'console', label: 'الكونسول والمراقبة', icon: Terminal },
+    { id: 'ai_chat', label: 'شات الذكاء الاصطناعي', icon: MessageSquare },
     { id: 'files', label: 'مدير الملفات والمحرر', icon: FileCode2 },
     { id: 'database', label: 'قاعدة البيانات', icon: Database },
     { id: 'backups', label: 'النسخ والتراجع', icon: History },
@@ -1073,6 +1131,14 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
             </div>
             <button
               type="button"
+              onClick={() => setActiveTab('ai_chat')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] text-blue-300 text-xs font-medium shrink-0 cursor-pointer"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>فتح شات الذكاء</span>
+            </button>
+            <button
+              type="button"
               disabled={aiLoading}
               onClick={() => void handleRunAiDiagnosis()}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium shrink-0 cursor-pointer"
@@ -1080,6 +1146,241 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
               <Sparkles className="w-3.5 h-3.5" />
               <span>{aiLoading ? 'جاري التحليل...' : 'تحليل المشكلة واقتراح حل'}</span>
             </button>
+          </div>
+        )}
+
+        {/* ================= TAB: INTERACTIVE AI ENGINEER CHAT ================= */}
+        {activeTab === 'ai_chat' && (
+          <div className="bg-[#11151E] border border-[#1E2534] rounded-xl overflow-hidden flex flex-col">
+            <div className="px-4 py-3 border-b border-[#1E2534] flex flex-wrap items-center justify-between gap-2 bg-[#0D121D]">
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="w-4 h-4 text-blue-400" />
+                <div>
+                  <h2 className="text-sm font-bold text-white">مهندس الذكاء الاصطناعي (شات مباشر مع صلاحيات كاملة بموافقتك)</h2>
+                  <p className="text-[11px] text-slate-400">
+                    يقرأ جميع السجلات والملفات وحالة node_modules، ويقترح أوامر وتعديلات وتثبيت مكتبات — ولا ينفذ شيئاً قبل موافقتك.
+                  </p>
+                </div>
+              </div>
+              {chatMessages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await clearBotAiChatApi(bot.id);
+                    setChatMessages(res.messages);
+                  }}
+                  className="text-xs text-slate-400 hover:text-red-400 cursor-pointer"
+                >
+                  محادثة جديدة
+                </button>
+              )}
+            </div>
+
+            {/* Quick Prompt Buttons */}
+            <div className="px-4 py-2.5 border-b border-[#1E2534] bg-[#0B0F17] flex flex-wrap gap-2">
+              {[
+                'ليش البوت ما يشتغل؟ افحص السجلات وملفات المشروع واقترح الحل',
+                'ثبت المكتبات الناقصة مع تخطي السكربتات المتعطلة',
+                'افحص محتوى مجلد البوت وحالة node_modules على السيرفر',
+                'شغّل البوت وتابع الأخطاء إن وجدت',
+              ].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  disabled={chatSending}
+                  onClick={() => void handleSendChatMessage(preset)}
+                  className="px-2.5 py-1 rounded-lg bg-[#141C2B] hover:bg-[#1D2840] border border-[#253149] text-[11px] text-slate-200 cursor-pointer disabled:opacity-50"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+
+            {chatError && (
+              <div className="mx-4 mt-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300 flex items-center justify-between">
+                <span>{chatError}</span>
+                <button type="button" onClick={() => setChatError(null)} className="cursor-pointer">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Chat Messages Stream */}
+            <div className="p-4 space-y-3 h-[430px] overflow-y-auto bg-[#070A0F]">
+              {chatMessages.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-center space-y-2 px-4">
+                  <MessageSquare className="w-8 h-8 text-blue-400/70" />
+                  <p className="text-sm font-semibold text-slate-200">تواصل مع الذكاء الاصطناعي لحل أي مشكلة في بوتك</p>
+                  <p className="text-xs text-slate-400 max-w-md">
+                    اسأله أو اطلب منه تثبيت مكتبات، فحص الملفات، تشغيل أوامر داخل مجلد البوت، تعديل الكود، أو تشغيل البوت — وكل إجراء سيظهر لك مع شرح ما سيحدث قبل التنفيذ.
+                  </p>
+                </div>
+              ) : (
+                chatMessages.map((msg) => (
+                  <div
+                    key={msg.id}
+                    className={`flex flex-col ${
+                      msg.role === 'user' ? 'items-start' : msg.role === 'system' ? 'items-center' : 'items-end'
+                    }`}
+                  >
+                    {msg.role === 'system' ? (
+                      <div className="w-full max-w-2xl bg-[#0D131F] border border-[#223047] rounded-xl p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-emerald-300">{msg.content}</span>
+                          {msg.exitCode !== undefined && msg.exitCode !== null && (
+                            <span
+                              dir="ltr"
+                              className={`text-[10px] font-mono px-2 py-0.5 rounded ${
+                                msg.exitCode === 0
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-red-500/15 text-red-300'
+                              }`}
+                            >
+                              exit {msg.exitCode}
+                            </span>
+                          )}
+                        </div>
+                        {msg.commandOutput && (
+                          <pre
+                            dir="ltr"
+                            className="bg-[#05080D] border border-[#1B2434] rounded-lg p-2.5 text-[11px] font-mono text-slate-200 max-h-44 overflow-auto text-left whitespace-pre-wrap break-all"
+                          >
+                            {msg.commandOutput}
+                          </pre>
+                        )}
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            disabled={chatSending}
+                            onClick={() =>
+                              void handleSendChatMessage(
+                                'اطّلعت على نتيجة التنفيذ السابقة؟ افحص السجلات الآن وقولي وش الخطوة الجاية عشان يشتغل البوت.',
+                              )
+                            }
+                            className="text-[11px] text-blue-300 hover:text-blue-200 cursor-pointer disabled:opacity-50"
+                          >
+                            أرسل النتيجة للذكاء ليكمل ←
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        className={`max-w-[88%] rounded-xl px-4 py-3 text-xs leading-relaxed space-y-2.5 ${
+                          msg.role === 'user'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-[#121927] border border-[#223047] text-slate-100'
+                        }`}
+                      >
+                        <p className="whitespace-pre-wrap">{msg.content}</p>
+
+                        {msg.proposedAction && (
+                          <div className="bg-[#070A0F] border border-blue-500/35 rounded-lg p-3 space-y-2 text-[11px]">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-bold text-blue-200">{msg.proposedAction.titleAr}</span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded border text-[10px] ${
+                                  msg.actionStatus === 'succeeded'
+                                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                    : msg.actionStatus === 'failed'
+                                      ? 'bg-red-500/15 border-red-500/40 text-red-300'
+                                      : msg.actionStatus === 'rejected'
+                                        ? 'bg-slate-600/20 border-slate-500/40 text-slate-300'
+                                        : 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                                }`}
+                              >
+                                {msg.actionStatus === 'succeeded'
+                                  ? 'تم التنفيذ'
+                                  : msg.actionStatus === 'failed'
+                                    ? 'فشل التنفيذ'
+                                    : msg.actionStatus === 'rejected'
+                                      ? 'مرفوض'
+                                      : 'بانتظار موافقتك'}
+                              </span>
+                            </div>
+                            <pre
+                              dir="ltr"
+                              className="font-mono text-[11px] text-emerald-300 bg-[#0B1019] border border-[#1D2636] rounded px-2 py-1.5 overflow-x-auto text-left whitespace-pre-wrap break-all"
+                            >
+                              {msg.proposedAction.commandPreview}
+                            </pre>
+                            {msg.proposedAction.payload.fixedContent && (
+                              <pre
+                                dir="ltr"
+                                className="font-mono text-[10px] text-slate-300 bg-[#0B1019] border border-[#1D2636] rounded p-2 max-h-36 overflow-auto text-left whitespace-pre-wrap"
+                              >
+                                {msg.proposedAction.payload.fixedContent.slice(0, 2000)}
+                              </pre>
+                            )}
+                            {msg.proposedAction.whatWillHappenAr.length > 0 && (
+                              <ul className="list-disc list-inside space-y-0.5 text-slate-300">
+                                {msg.proposedAction.whatWillHappenAr.map((w, i) => (
+                                  <li key={i}>{w}</li>
+                                ))}
+                              </ul>
+                            )}
+                            {pendingAction?.id === msg.proposedAction.id && (
+                              <div className="flex flex-wrap justify-end gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  disabled={actionBusy}
+                                  onClick={() => void handleRejectPendingAction()}
+                                  className="px-3 py-1.5 rounded-lg border border-[#2A3447] text-slate-300 hover:text-white cursor-pointer disabled:opacity-50"
+                                >
+                                  رفض
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={actionBusy}
+                                  onClick={() => void handleApprovePendingAction()}
+                                  className="px-3 py-1.5 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  {actionBusy ? 'جاري التنفيذ...' : 'موافقة وتنفيذ'}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+              {chatSending && (
+                <div className="flex justify-end">
+                  <div className="bg-[#121927] border border-[#223047] rounded-xl px-4 py-2.5 text-xs text-blue-300 flex items-center gap-2">
+                    <Sparkles className="w-3.5 h-3.5 animate-pulse" />
+                    <span>يفحص ملفات البوت وسجلاته ويفكر في أفضل حل...</span>
+                  </div>
+                </div>
+              )}
+              <div ref={chatEndRef} />
+            </div>
+
+            {/* Chat Input */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSendChatMessage();
+              }}
+              className="p-3 border-t border-[#1E2534] bg-[#0B0F17] flex items-center gap-2"
+            >
+              <input
+                type="text"
+                disabled={chatSending}
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="اكتب مشكلتك أو اطلب من الذكاء تثبيت مكتبة / تعديل ملف / تشغيل أمر..."
+                className="flex-1 bg-[#111724] border border-[#243047] rounded-lg px-3.5 py-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500 disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={chatSending || !chatInput.trim()}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>إرسال</span>
+              </button>
+            </form>
           </div>
         )}
         {/* ================= TAB: FILE MANAGER & IDE EDITOR ================= */}

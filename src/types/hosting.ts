@@ -159,8 +159,14 @@ export type BotRecoveryActionType =
   | 'npm_install_ignore_scripts'
   | 'npm_install_force'
   | 'install_missing_package'
+  | 'run_shell_command'
   | 'update_start_command'
   | 'apply_code_fix'
+  | 'delete_file'
+  | 'set_env_var'
+  | 'start_bot'
+  | 'restart_bot'
+  | 'stop_bot'
   | 'none';
 
 export interface PendingBotAction {
@@ -176,12 +182,27 @@ export interface PendingBotAction {
   riskNoteAr: string;
   payload: {
     targetPackage?: string;
+    shellCommand?: string;
     suggestedStartCommand?: string;
     targetFilePath?: string;
     fixedContent?: string;
+    envKey?: string;
+    envValue?: string;
+    envIsSecret?: boolean;
   };
   botWorkDir?: string;
   createdAtMs: number;
+}
+
+export interface AiChatMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  timestampMs: number;
+  proposedAction?: PendingBotAction | null;
+  actionStatus?: 'pending' | 'approved' | 'rejected' | 'succeeded' | 'failed';
+  commandOutput?: string;
+  exitCode?: number | null;
 }
 
 export interface AiDiagnosisResponse {

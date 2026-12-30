@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import type {
+  AiChatMessage,
   AiDiagnosisResponse,
   BotFileDoc,
   BotLogDoc,
@@ -9,7 +10,13 @@ import type {
   DetectedTokenLocation,
   PendingBotAction,
 } from '../src/types/hosting.ts';
-import { isSafeStartCommand, isValidNpmPackageName } from './botProcessManager.ts';
+import {
+  getBotDirectorySummary,
+  isSafeBotRelativePath,
+  isSafeBotShellCommand,
+  isSafeStartCommand,
+  isValidNpmPackageName,
+} from './botProcessManager.ts';
 import {
   formatTokenLocationsForPrompt,
   getSafeDetectedTokens,
@@ -431,4 +438,353 @@ export async function diagnoseBotIssue(input: DiagnoseInput): Promise<AiDiagnosi
     detectedTokens,
     analyzedAtMs: Date.now(),
   };
+}
+
+const CHAT_SCHEMA = {
+  type: 'object',
+  properties: {
+    replyAr: {
+      type: 'string',
+      description: 'Friendly, expert, clear Arabic conversational response explaining findings, answering the user, and introducing any proposed action.',
+    },
+    action: {
+      type: 'object',
+      properties: {
+        type: {
+          type: 'string',
+          enum: [
+            'none',
+            'npm_install_ignore_scripts',
+            'npm_install_force',
+            'install_missing_package',
+            'run_shell_command',
+            'update_start_command',
+            'apply_code_fix',
+            'delete_file',
+            'set_env_var',
+            'start_bot',
+            'restart_bot',
+            'stop_bot',
+          ],
+          description: 'Action to propose for explicit user approval. Use "none" if only answering a question.',
+        },
+        titleAr: { type: 'string', description: 'Short Arabic title for the approval card.' },
+        reasonAr: { type: 'string', description: 'Why this action helps right now (in Arabic).' },
+        whatWillHappenAr: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Clear Arabic bullet points explaining EXACTLY what will happen on the server if the user approves.',
+        },
+        riskLevel: { type: 'string', enum: ['low', 'medium'] },
+        riskNoteAr: { type: 'string', description: 'Any side effect or precaution note in Arabic.' },
+        targetPackage: { type: 'string', description: 'npm package name for install_missing_package.' },
+        shellCommand: {
+          type: 'string',
+          description: 'Single safe command inside bot folder for run_shell_command (no &&, |, ;, rm, del, powershell, or C:\\ paths). Allowed heads: npm, npx, node, python, pip, bun, dir, ls, type, cat.',
+        },
+        suggestedStartCommand: { type: 'string', description: 'Start command for update_start_command.' },
+        targetFilePath: { type: 'string', description: 'Relative file path for apply_code_fix or delete_file.' },
+        fixedContent: { type: 'string', description: 'FULL file content for apply_code_fix (never include <REDACTED_TOKEN:...>).' },
+        envKey: { type: 'string', description: 'Environment variable key for set_env_var.' },
+        envValue: { type: 'string', description: 'Environment variable value for set_env_var.' },
+        envIsSecret: { type: 'boolean', description: 'Whether env var is secret.' },
+      },
+      required: ['type', 'titleAr', 'reasonAr', 'whatWillHappenAr', 'riskLevel', 'riskNoteAr'],
+    },
+  },
+  required: ['replyAr', 'action'],
+} as const;
+
+export interface ChatEngineerInput {
+  botName: string;
+  botStatus: string;
+  runtime: BotRuntime;
+  startCommand: string;
+  botWorkDir?: string;
+  hasToken: boolean;
+  tokenSourceLabel?: string;
+  envKeys: string[];
+  files: BotFileDoc[];
+  logs: BotLogDoc[];
+  detectedTokens?: DetectedTokenLocation[];
+  history: AiChatMessage[];
+  userMessage: string;
+}
+
+interface RawChatJson {
+  replyAr?: string;
+  action?: {
+    type?: BotRecoveryActionType;
+    titleAr?: string;
+    reasonAr?: string;
+    whatWillHappenAr?: unknown[];
+    riskLevel?: 'low' | 'medium';
+    riskNoteAr?: string;
+    targetPackage?: string;
+    shellCommand?: string;
+    suggestedStartCommand?: string;
+    targetFilePath?: string;
+    fixedContent?: string;
+    envKey?: string;
+    envValue?: string;
+    envIsSecret?: boolean;
+  };
+}
+
+function buildValidatedChatAction(
+  parsed: RawChatJson,
+  botWorkDir?: string,
+): PendingBotAction | null {
+  const a = parsed.action;
+  if (!a || !a.type || a.type === 'none') return null;
+
+  const whatWillHappenAr = Array.isArray(a.whatWillHappenAr)
+    ? a.whatWillHappenAr.map((x) => String(x)).filter(Boolean).slice(0, 6)
+    : [];
+  const riskLevel: 'low' | 'medium' = a.riskLevel === 'medium' ? 'medium' : 'low';
+  const problemAr = a.reasonAr || 'إجراء مقترح من مهندس الذكاء الاصطناعي لحل المشكلة.';
+  const base = {
+    id: crypto.randomUUID(),
+    source: 'ai_gemini' as const,
+    problemAr,
+    reasonAr: a.reasonAr || problemAr,
+    whatWillHappenAr:
+      whatWillHappenAr.length > 0
+        ? whatWillHappenAr
+        : ['سيتم تنفيذ هذا الإجراء داخل مجلد البوت فقط بعد موافقتك.'],
+    riskLevel,
+    riskNoteAr: a.riskNoteAr || 'راجع تفاصيل الأمر أعلاه قبل الموافقة.',
+    botWorkDir,
+    createdAtMs: Date.now(),
+  };
+
+  if (a.type === 'npm_install_ignore_scripts') {
+    return {
+      ...base,
+      type: 'npm_install_ignore_scripts',
+      titleAr: a.titleAr || 'تثبيت المكتبات مع تخطي السكربتات المتعطلة',
+      commandPreview: 'npm install --no-audit --no-fund --legacy-peer-deps --ignore-scripts',
+      payload: {},
+    };
+  }
+
+  if (a.type === 'npm_install_force') {
+    return {
+      ...base,
+      type: 'npm_install_force',
+      riskLevel: 'medium',
+      titleAr: a.titleAr || 'تثبيت إجباري للمكتبات (--force --ignore-scripts)',
+      commandPreview: 'npm install --no-audit --no-fund --force --ignore-scripts',
+      payload: {},
+    };
+  }
+
+  if (a.type === 'install_missing_package') {
+    const pkg = a.targetPackage?.trim() || '';
+    if (!isValidNpmPackageName(pkg)) return null;
+    return {
+      ...base,
+      type: 'install_missing_package',
+      titleAr: a.titleAr || `تثبيت المكتبة: ${pkg}`,
+      commandPreview: `npm install ${pkg} --no-audit --no-fund --legacy-peer-deps --ignore-scripts`,
+      payload: { targetPackage: pkg },
+    };
+  }
+
+  if (a.type === 'run_shell_command') {
+    const cmd = a.shellCommand?.trim() || '';
+    if (!isSafeBotShellCommand(cmd).ok) return null;
+    return {
+      ...base,
+      type: 'run_shell_command',
+      titleAr: a.titleAr || `تنفيذ أمر: ${cmd}`,
+      commandPreview: cmd,
+      payload: { shellCommand: cmd },
+    };
+  }
+
+  if (a.type === 'update_start_command') {
+    const nextCmd = a.suggestedStartCommand?.trim() || '';
+    if (!isSafeStartCommand(nextCmd)) return null;
+    return {
+      ...base,
+      type: 'update_start_command',
+      titleAr: a.titleAr || `تغيير أمر التشغيل إلى: ${nextCmd}`,
+      commandPreview: nextCmd,
+      payload: { suggestedStartCommand: nextCmd },
+    };
+  }
+
+  if (a.type === 'apply_code_fix') {
+    const targetPath = a.targetFilePath?.trim() || '';
+    const content = typeof a.fixedContent === 'string' ? a.fixedContent : '';
+    if (!isSafeBotRelativePath(targetPath) || !content || content.includes('<REDACTED_TOKEN:')) {
+      return null;
+    }
+    return {
+      ...base,
+      type: 'apply_code_fix',
+      riskLevel: 'medium',
+      titleAr: a.titleAr || `تعديل / إنشاء الملف: ${targetPath}`,
+      commandPreview: `حفظ الملف: ${targetPath} (${content.split('\n').length} سطر)`,
+      payload: { targetFilePath: targetPath, fixedContent: content },
+    };
+  }
+
+  if (a.type === 'delete_file') {
+    const targetPath = a.targetFilePath?.trim() || '';
+    if (!isSafeBotRelativePath(targetPath)) return null;
+    return {
+      ...base,
+      type: 'delete_file',
+      riskLevel: 'medium',
+      titleAr: a.titleAr || `حذف الملف: ${targetPath}`,
+      commandPreview: `DELETE ${targetPath}`,
+      payload: { targetFilePath: targetPath },
+    };
+  }
+
+  if (a.type === 'set_env_var') {
+    const key = a.envKey?.trim().toUpperCase() || '';
+    const value = typeof a.envValue === 'string' ? a.envValue : '';
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || value.includes('<REDACTED_TOKEN:')) return null;
+    return {
+      ...base,
+      type: 'set_env_var',
+      titleAr: a.titleAr || `تحديث المتغير ${key} في .env`,
+      commandPreview: `${key}=${a.envIsSecret ? '••••••••' : value}`,
+      payload: { envKey: key, envValue: value, envIsSecret: Boolean(a.envIsSecret) },
+    };
+  }
+
+  if (a.type === 'start_bot' || a.type === 'restart_bot' || a.type === 'stop_bot') {
+    const labelMap = {
+      start_bot: 'تشغيل البوت الآن',
+      restart_bot: 'إعادة تشغيل البوت الآن',
+      stop_bot: 'إيقاف البوت الآن',
+    };
+    return {
+      ...base,
+      type: a.type,
+      titleAr: a.titleAr || labelMap[a.type],
+      commandPreview: labelMap[a.type],
+      payload: {},
+    };
+  }
+
+  return null;
+}
+
+export async function chatWithBotEngineer(input: ChatEngineerInput): Promise<{
+  replyAr: string;
+  proposedAction: PendingBotAction | null;
+}> {
+  const ai = getGeminiClient();
+  const detectedTokens = input.detectedTokens ?? getSafeDetectedTokens(input.files);
+
+  const diskSummary = input.botWorkDir
+    ? getBotDirectorySummary(input.botWorkDir, input.runtime)
+    : 'Disk path unavailable';
+
+  const recentLogs = input.logs
+    .slice(-100)
+    .map((l) => `[${l.level.toUpperCase()}] ${redactTextSecrets(l.message)}`)
+    .join('\n');
+
+  const safeFiles = input.files
+    .filter((f) => !shouldSkipScanFile(f.path))
+    .sort((a, b) => filePriority(a.path) - filePriority(b.path))
+    .slice(0, 18)
+    .map((f) => `--- FILE: ${f.path} (${f.language}) ---\n${redactTextSecrets(f.content.slice(0, 7500))}`)
+    .join('\n\n');
+
+  const transcript = input.history
+    .slice(-16)
+    .map((m) => {
+      const who = m.role === 'user' ? 'USER' : m.role === 'assistant' ? 'AI' : 'SYSTEM_RESULT';
+      const extra = m.commandOutput ? `\n[OUTPUT exit=${m.exitCode ?? '?'}]\n${redactTextSecrets(m.commandOutput.slice(-2500))}` : '';
+      return `${who}: ${redactTextSecrets(m.content)}${extra}`;
+    })
+    .join('\n\n');
+
+  const prompt = [
+    '=== BOT CONTEXT ===',
+    `Bot Name: ${input.botName}`,
+    `Current Status: ${input.botStatus}`,
+    `Runtime: ${input.runtime}`,
+    `Host OS: ${process.platform} (${process.arch}) | Node: ${process.version}`,
+    `Start Command: ${input.startCommand}`,
+    `Token Available: ${input.hasToken ? `YES (${input.tokenSourceLabel || 'detected'})` : 'NO'}`,
+    `Panel .env Keys (values hidden): ${input.envKeys.join(', ') || 'none'}`,
+    '',
+    '=== DISK & NODE_MODULES STATUS ===',
+    diskSummary,
+    '',
+    '=== DETECTED TOKEN LOCATIONS (values redacted) ===',
+    formatTokenLocationsForPrompt(detectedTokens),
+    '',
+    '=== RECENT CONSOLE LOGS (last 100 lines) ===',
+    recentLogs || '(No logs)',
+    '',
+    '=== PROJECT FILES (secrets redacted) ===',
+    safeFiles || '(No files)',
+    '',
+    '=== CONVERSATION HISTORY ===',
+    transcript || '(Start of conversation)',
+    '',
+    '=== NEW USER MESSAGE ===',
+    input.userMessage,
+  ].join('\n');
+
+  const systemInstruction = [
+    'You are the dedicated, ultra-smart AI DevOps Engineer inside Q1 Host for this exact Discord bot.',
+    'You can talk naturally in Arabic with the user like a senior engineer solving the problem WITH them step by step.',
+    'You have FULL visibility into the bot logs, files, disk/node_modules status, OS, Node.js version, and command outputs.',
+    'You can propose ANY of these actions (ALWAYS requiring explicit user approval via the built-in Approval Card before execution):',
+    '- npm_install_ignore_scripts: reinstall all deps skipping crashing postinstall scripts (fixes @distube/yt-dlp/script/download.js on Windows/Node 26!)',
+    '- npm_install_force: force reinstall ignoring peer conflicts',
+    '- install_missing_package: install one specific npm package (set targetPackage)',
+    '- run_shell_command: run ONE safe command strictly inside the bot folder (allowed heads: npm, npx, node, python, pip, bun, dir, ls, type, cat — NO &&, |, ;, rm, del, powershell, or C:\\ paths! Great for `node fix-ytdlp.js`, `npm ls`, `npm uninstall x`, `dir`, `node -v`, etc.)',
+    '- apply_code_fix: create or edit ANY project file (provide FULL content in fixedContent; NEVER include <REDACTED_TOKEN:...> or overwrite files containing real redacted tokens!)',
+    '- delete_file: delete a project file (targetFilePath)',
+    '- update_start_command: change bot startCommand (suggestedStartCommand)',
+    '- set_env_var: add/update an env variable (envKey, envValue, envIsSecret)',
+    '- start_bot / restart_bot / stop_bot: control the bot process directly',
+    'ALWAYS explain clearly in replyAr AND in action.whatWillHappenAr what you found and EXACTLY what will happen when the user clicks Approve.',
+    'If the bot needs a library installed or a command run right now, propose the single best next action directly so the user can approve with one click!',
+    'Remember: tokens shown as <REDACTED_TOKEN:...> ARE real working tokens — do NOT tell the user their token is missing or broken just because it is redacted.',
+    'Respond ONLY in valid JSON matching the schema.',
+  ].join(' ');
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    input: prompt,
+    system_instruction: systemInstruction,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: CHAT_SCHEMA as unknown as Record<string, unknown>,
+    },
+  });
+
+  const rawText = interaction.output_text?.trim();
+  if (!rawText) {
+    throw new Error('لم يرسل الذكاء الاصطناعي رداً. يرجى المحاولة مرة أخرى.');
+  }
+
+  let parsed: RawChatJson;
+  try {
+    parsed = JSON.parse(rawText) as RawChatJson;
+  } catch {
+    throw new Error('تعذر قراءة رد الذكاء الاصطناعي بصيغة JSON.');
+  }
+
+  const replyAr =
+    typeof parsed.replyAr === 'string' && parsed.replyAr.trim()
+      ? parsed.replyAr.trim()
+      : 'فحصت ملفات البوت وسجلاته. كيف تحب نكمل؟';
+
+  const proposedAction = buildValidatedChatAction(parsed, input.botWorkDir);
+  return { replyAr, proposedAction };
 }

@@ -2,6 +2,7 @@ import type {
   AdminBotGuildsInfo,
   AdminBotInspectResponse,
   AdminOverviewResponse,
+  AiChatMessage,
   AiDiagnosisResponse,
   AuthMeResponse,
   BillingCycle,
@@ -267,6 +268,34 @@ export function diagnoseBotAiApi(
   });
 }
 
+export function fetchBotAiChatApi(botId: string): Promise<{
+  messages: AiChatMessage[];
+  pendingAction?: PendingBotAction | null;
+  botWorkDir?: string;
+}> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/ai-chat`);
+}
+
+export function sendBotAiChatApi(
+  botId: string,
+  message: string,
+): Promise<{
+  messages: AiChatMessage[];
+  pendingAction?: PendingBotAction | null;
+  logs: BotLogDoc[];
+}> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/ai-chat`, {
+    method: 'POST',
+    body: JSON.stringify({ message }),
+  });
+}
+
+export function clearBotAiChatApi(botId: string): Promise<{ messages: AiChatMessage[] }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/ai-chat`, {
+    method: 'DELETE',
+  });
+}
+
 export function applyBotActionApi(
   botId: string,
   actionId: string,
@@ -274,8 +303,11 @@ export function applyBotActionApi(
   ok: boolean;
   bot: DiscordBotDoc;
   files: BotFileDoc[];
+  envVars?: BotEnvVarDoc[];
   logs: BotLogDoc[];
   pendingAction?: PendingBotAction | null;
+  chatMessages?: AiChatMessage[];
+  actionResult?: { exitCode: number | null; output: string };
 }> {
   return apiRequest(`/api/bots/${encodeURIComponent(botId)}/apply-action`, {
     method: 'POST',
@@ -285,7 +317,12 @@ export function applyBotActionApi(
 
 export function rejectBotActionApi(
   botId: string,
-): Promise<{ ok: boolean; logs: BotLogDoc[]; pendingAction?: PendingBotAction | null }> {
+): Promise<{
+  ok: boolean;
+  logs: BotLogDoc[];
+  pendingAction?: PendingBotAction | null;
+  chatMessages?: AiChatMessage[];
+}> {
   return apiRequest(`/api/bots/${encodeURIComponent(botId)}/reject-action`, {
     method: 'POST',
   });

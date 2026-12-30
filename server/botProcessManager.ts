@@ -17,6 +17,7 @@ const UNSAFE_CMD_CHARS = /[;&|`$<>()\r\n]/;
 
 interface RunningBotEntry {
   botId: string;
+  runId: string;
   proc: ChildProcess | null;
   pid: number | null;
   startedAtMs: number;
@@ -25,6 +26,7 @@ interface RunningBotEntry {
 }
 
 const runningBots = new Map<string, RunningBotEntry>();
+const latestRunIds = new Map<string, string>();
 
 export function sanitizeBotFolderId(botId: string): string {
   const safe = botId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
@@ -573,11 +575,69 @@ export function detectInstallFailureAction(
   return null;
 }
 
+export function detectRuntimeBinaryAction(
+  outputText: string,
+  botDir: string,
+): PendingBotAction | null {
+  const text = outputText || '';
+  if (/ffmpeg is not installed|ffmpeg-static[\\/]+ffmpeg(?:\.exe)?|cannot find ffmpeg|ENOENT.*ffmpeg/i.test(text)) {
+    const cmd = 'npm rebuild ffmpeg-static';
+    return {
+      id: crypto.randomUUID(),
+      type: 'run_shell_command',
+      source: 'auto_detector',
+      titleAr: 'تحميل ملف ffmpeg.exe الناقص لتشغيل الصوتيات',
+      problemAr: 'ملف ffmpeg.exe غير موجود داخل node_modules/ffmpeg-static (تم تخطيه سابقاً عند استخدام --ignore-scripts).',
+      reasonAr: 'تشغيل `npm rebuild ffmpeg-static` يعيد تحميل ملف ffmpeg.exe الرسمي فقط بدون إعادة تثبيت باقي المكتبات وبدون لمس كود البوت.',
+      commandPreview: cmd,
+      whatWillHappenAr: [
+        'سيتم تشغيل `npm rebuild ffmpeg-static` داخل مجلد البوت فقط.',
+        'سيتم تنزيل ملف ffmpeg.exe إلى المسار node_modules/ffmpeg-static/ffmpeg.exe.',
+        'لن يتم تعديل أو حذف ملفات البوت أو التوكنات.',
+        'بعدها ستعمل أوامر الصوت (!شغل / تشغيل الأغاني) فوراً.',
+      ],
+      riskLevel: 'low',
+      riskNoteAr: 'منخفضة — يحمل ملف ffmpeg الرسمي فقط داخل مجلد البوت.',
+      payload: { shellCommand: cmd },
+      botWorkDir: botDir,
+      createdAtMs: Date.now(),
+    };
+  }
+  if (/yt-dlp(?:\.exe)?.*(?:ENOENT|not found|missing|failed)|spawn.*yt-dlp/i.test(text)) {
+    const hasFixScript = fs.existsSync(path.join(botDir, 'fix-ytdlp.js'));
+    const cmd = hasFixScript ? 'node fix-ytdlp.js' : 'npm rebuild @distube/yt-dlp';
+    return {
+      id: crypto.randomUUID(),
+      type: 'run_shell_command',
+      source: 'auto_detector',
+      titleAr: hasFixScript ? 'تشغيل سكربت fix-ytdlp.js لإصلاح yt-dlp' : 'إعادة تحميل أداة yt-dlp',
+      problemAr: 'أداة yt-dlp المطلوبة لجلب الصوتيات غير متوفرة أو تعذر تشغيلها.',
+      reasonAr: hasFixScript
+        ? 'المشروع يحتوي بالفعل على سكربت fix-ytdlp.js لإصلاح وتحميل yt-dlp تلقائياً.'
+        : 'إعادة بناء حزمة @distube/yt-dlp تقوم بتحميل الملف التنفيذي المطلوب.',
+      commandPreview: cmd,
+      whatWillHappenAr: [
+        `سيتم تشغيل الأمر \`${cmd}\` داخل مجلد البوت فقط.`,
+        'لن يتم تعديل ملفات التوكنات أو الإعدادات.',
+        'بعد الاكتمال يمكنك تجربة تشغيل الصوت في ديسكورد.',
+      ],
+      riskLevel: 'low',
+      riskNoteAr: 'منخفضة — يصلح أداة الصوت فقط داخل مجلد البوت.',
+      payload: { shellCommand: cmd },
+      botWorkDir: botDir,
+      createdAtMs: Date.now(),
+    };
+  }
+  return null;
+}
+
 export function detectCrashRecoveryAction(
   stderrText: string,
   runtime: BotRuntime,
   botDir: string,
 ): PendingBotAction | null {
+  const binaryAction = detectRuntimeBinaryAction(stderrText, botDir);
+  if (binaryAction) return binaryAction;
   if (runtime === 'python312') return null;
   const missingPkg = extractMissingModuleName(stderrText);
   if (!missingPkg) return null;
@@ -687,11 +747,30 @@ function attachAndLaunchActualBot(params: {
   entry.pid = child.pid ?? null;
 
   let recentStderr = '';
-  pipeLines(child.stdout, 'info', onLog);
+  let binaryWarned = false;
+  const checkLiveBinaryIssue = (msg: string) => {
+    if (binaryWarned || !onNeedsAction) return;
+    if (/ffmpeg is not installed|ffmpeg-static[\\/]+ffmpeg|ENOENT.*(?:ffmpeg|yt-dlp)/i.test(msg)) {
+      const proposal = detectRuntimeBinaryAction(msg, botDir);
+      if (proposal) {
+        binaryWarned = true;
+        onLog(
+          'system',
+          `[APPROVAL NEEDED] تم رصد مشكلة أثناء التشغيل (${proposal.titleAr}) — لن يُنفذ قبل موافقتك.`,
+        );
+        onNeedsAction(proposal);
+      }
+    }
+  };
+  pipeLines(child.stdout, 'info', (lvl, msg) => {
+    onLog(lvl, msg);
+    checkLiveBinaryIssue(msg);
+  });
   pipeLines(child.stderr, 'error', (lvl, msg) => {
     recentStderr += `\n${msg}`;
     if (recentStderr.length > 8000) recentStderr = recentStderr.slice(-8000);
     onLog(lvl, msg);
+    checkLiveBinaryIssue(msg);
   });
 
   child.on('error', (err) => {
@@ -699,6 +778,14 @@ function attachAndLaunchActualBot(params: {
   });
 
   child.on('close', (code, signal) => {
+    const isStaleRun = latestRunIds.get(bot.id) !== entry.runId;
+    if (isStaleRun) {
+      // A newer process already replaced this run (restart race) — NEVER overwrite live status!
+      if (runningBots.get(bot.id) === entry) {
+        runningBots.delete(bot.id);
+      }
+      return;
+    }
     const wasManual = entry.stopping;
     if (!wasManual && code !== 0) {
       const proposal = detectCrashRecoveryAction(recentStderr, bot.runtime, botDir);
@@ -738,7 +825,16 @@ export async function startBotProcess(params: StartBotProcessParams): Promise<{
 
   const { bot, files, envVars, resolvedPrimaryToken, onLog, onExit, onNeedsAction } = params;
 
+  // Assign new runId BEFORE stopping old process so old onExit sees isStaleRun=true and won't flip status offline!
+  const runId = crypto.randomUUID();
+  latestRunIds.set(bot.id, runId);
+
   await stopBotProcess(bot.id);
+
+  // If another start/stop happened while waiting for stopBotProcess, abort this obsolete launch
+  if (latestRunIds.get(bot.id) !== runId) {
+    return { pid: null, botDir: getBotWorkDir(bot.id), startedDisplay: '' };
+  }
 
   const { botDir, writtenCount } = materializeBotFiles(bot.id, files, envVars);
   const detected = autoDetectStartCommand(bot.runtime, bot.startCommand, botDir);
@@ -753,6 +849,7 @@ export async function startBotProcess(params: StartBotProcessParams): Promise<{
 
   const entry: RunningBotEntry = {
     botId: bot.id,
+    runId,
     proc: null,
     pid: null,
     startedAtMs: Date.now(),
@@ -776,6 +873,10 @@ export async function startBotProcess(params: StartBotProcessParams): Promise<{
       label: '[NPM] جاري تشغيل: npm install --no-audit --no-fund --legacy-peer-deps',
       onLog,
       onDone: (code, outText) => {
+        if (latestRunIds.get(bot.id) !== entry.runId) {
+          if (runningBots.get(bot.id) === entry) runningBots.delete(bot.id);
+          return;
+        }
         if (entry.stopping || runningBots.get(bot.id) !== entry) {
           onExit(code, null, true);
           return;
@@ -825,7 +926,12 @@ export async function runApprovedBotAction(params: {
   }
 
   const { action, bot, files, envVars, resolvedPrimaryToken, onLog, onExit, onNeedsAction } = params;
+  const runId = crypto.randomUUID();
+  latestRunIds.set(bot.id, runId);
   await stopBotProcess(bot.id);
+  if (latestRunIds.get(bot.id) !== runId) {
+    return { botDir: getBotWorkDir(bot.id), commandDisplay: '' };
+  }
 
   const { botDir } = materializeBotFiles(bot.id, files, envVars);
   const detected = autoDetectStartCommand(bot.runtime, bot.startCommand, botDir);
@@ -859,6 +965,7 @@ export async function runApprovedBotAction(params: {
 
   const entry: RunningBotEntry = {
     botId: bot.id,
+    runId,
     proc: null,
     pid: null,
     startedAtMs: Date.now(),
@@ -876,6 +983,10 @@ export async function runApprovedBotAction(params: {
     label: `[APPROVED RUN] جاري تنفيذ الأمر بعد موافقتك: ${commandDisplay}`,
     onLog,
     onDone: (code, outText) => {
+      if (latestRunIds.get(bot.id) !== entry.runId) {
+        if (runningBots.get(bot.id) === entry) runningBots.delete(bot.id);
+        return;
+      }
       if (entry.stopping || runningBots.get(bot.id) !== entry) {
         onExit(code, null, true);
         return;
@@ -905,4 +1016,193 @@ export async function runApprovedBotAction(params: {
   });
 
   return { botDir, commandDisplay };
+}
+
+const SAFE_SHELL_ALLOWED_HEADS = new Set([
+  'npm',
+  'npm.cmd',
+  'npx',
+  'npx.cmd',
+  'node',
+  'node.exe',
+  'python',
+  'python3',
+  'py',
+  'pip',
+  'pip3',
+  'bun',
+  'dir',
+  'ls',
+  'type',
+  'cat',
+  'pwd',
+  'cd',
+  'findstr',
+  'where',
+  'which',
+  'echo',
+]);
+
+const FORBIDDEN_SHELL_PATTERNS = [
+  /[;&|`$<>]/,
+  /\r|\n/,
+  /\.\.[/\\]/,
+  /(?:^|\s)(?:rm|del|erase|rmdir|rd|format|diskpart|shutdown|reboot|reg|netsh|sc|taskkill|kill|icacls|chmod|chown|curl|wget|powershell|pwsh|cmd\.exe|bash|sh)(?:\s|$)/i,
+  /[a-zA-Z]:\\/,
+];
+
+export function isSafeBotShellCommand(rawCommand: string): { ok: boolean; reason?: string } {
+  const trimmed = (rawCommand || '').trim();
+  if (!trimmed) return { ok: false, reason: 'الأمر فارغ.' };
+  if (trimmed.length > 260) return { ok: false, reason: 'الأمر أطول من الحد المسموح.' };
+  for (const pattern of FORBIDDEN_SHELL_PATTERNS) {
+    if (pattern.test(trimmed)) {
+      return { ok: false, reason: 'الأمر يحتوي على رموز أو تعليمات غير مسموح بها خارج مجلد البوت.' };
+    }
+  }
+  const tokens = splitSimpleArgs(trimmed);
+  if (tokens.length === 0) return { ok: false, reason: 'الأمر غير صالح.' };
+  const head = tokens[0].toLowerCase();
+  if (!SAFE_SHELL_ALLOWED_HEADS.has(head)) {
+    return {
+      ok: false,
+      reason: `الأمر "${tokens[0]}" غير مسموح. الأوامر المدعومة: npm / npx / node / python / pip / bun / dir / ls / type / cat.`,
+    };
+  }
+  return { ok: true };
+}
+
+export function getBotDirectorySummary(botDir: string, runtime: BotRuntime): string {
+  if (!fs.existsSync(botDir)) {
+    return `Bot folder does not exist yet on disk (${botDir}). It will be created automatically when started.`;
+  }
+  try {
+    const entries = fs.readdirSync(botDir, { withFileTypes: true });
+    const topItems = entries
+      .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
+      .slice(0, 40);
+    const hasNodeModules = fs.existsSync(path.join(botDir, 'node_modules'));
+    let nmCount = 0;
+    if (hasNodeModules) {
+      try {
+        nmCount = fs.readdirSync(path.join(botDir, 'node_modules')).filter((x) => !x.startsWith('.')).length;
+      } catch {
+        nmCount = 0;
+      }
+    }
+    const missing = getMissingNodeDependencies(botDir, runtime);
+    return [
+      `Disk Path: ${botDir}`,
+      `Top-level items on disk (${topItems.length}): ${topItems.join(', ') || '(empty)'}`,
+      `node_modules present: ${hasNodeModules ? `YES (${nmCount} entries)` : 'NO'}`,
+      runtime !== 'python312'
+        ? `Missing package.json dependencies on disk: ${missing.length > 0 ? missing.join(', ') : 'NONE (all installed!)'}`
+        : 'Runtime is Python (uses requirements.txt / pip).',
+    ].join('\n');
+  } catch {
+    return `Unable to read disk folder: ${botDir}`;
+  }
+}
+
+export async function runApprovedShellCommand(params: {
+  botId: string;
+  shellCommand: string;
+  files: BotFileDoc[];
+  envVars: BotEnvVarDoc[];
+  resolvedPrimaryToken?: string;
+  onLog: (level: LogLevel, message: string) => void;
+  timeoutMs?: number;
+}): Promise<{ exitCode: number | null; output: string; botDir: string }> {
+  const check = isSafeBotShellCommand(params.shellCommand);
+  if (!check.ok) {
+    throw new Error(check.reason || 'الأمر غير مسموح به لأسباب أمنية.');
+  }
+
+  const { botDir } = materializeBotFiles(params.botId, params.files, params.envVars);
+  const env = buildIsolatedBotEnv(params.envVars, params.resolvedPrimaryToken);
+  env['PYTHONIOENCODING'] = 'utf-8';
+
+  const tokens = splitSimpleArgs(params.shellCommand.trim());
+  let exe = tokens[0];
+  let args = tokens.slice(1);
+  let useShell = false;
+
+  const lowerExe = exe.toLowerCase();
+  if (lowerExe === 'node' || lowerExe === 'node.exe') {
+    exe = process.execPath;
+  } else if (lowerExe === 'npm' || lowerExe === 'npm.cmd' || lowerExe === 'npx' || lowerExe === 'npx.cmd') {
+    exe = process.platform === 'win32' ? `${lowerExe.replace(/\.cmd$/, '')}.cmd` : lowerExe.replace(/\.cmd$/, '');
+    useShell = process.platform === 'win32';
+  } else if (lowerExe === 'python' || lowerExe === 'python3' || lowerExe === 'py') {
+    exe = process.platform === 'win32' ? 'python' : 'python3';
+  } else if (lowerExe === 'pip' || lowerExe === 'pip3') {
+    exe = process.platform === 'win32' ? 'python' : 'python3';
+    args = ['-m', 'pip', ...args];
+  } else if (
+    lowerExe === 'dir' ||
+    lowerExe === 'type' ||
+    lowerExe === 'where' ||
+    lowerExe === 'echo'
+  ) {
+    useShell = true;
+  } else if (lowerExe === 'ls' || lowerExe === 'cat' || lowerExe === 'pwd' || lowerExe === 'which') {
+    useShell = process.platform !== 'win32';
+  }
+
+  params.onLog('system', `[AI CMD] تشغيل داخل مجلد البوت: ${params.shellCommand}`);
+
+  return new Promise((resolve, reject) => {
+    let output = '';
+    let finished = false;
+    const timeoutMs = params.timeoutMs ?? 120_000;
+
+    let child: ChildProcess;
+    try {
+      child = spawn(exe, args, {
+        cwd: botDir,
+        env,
+        shell: useShell,
+        detached: process.platform !== 'win32',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error('تعذر تشغيل الأمر على الخادم.'));
+      return;
+    }
+
+    const append = (lvl: LogLevel, line: string) => {
+      const safe = redactTextSecrets(line);
+      output += (output ? '\n' : '') + safe;
+      if (output.length > 8000) output = output.slice(-8000);
+      params.onLog(lvl, safe);
+    };
+
+    pipeLines(child.stdout, 'info', append);
+    pipeLines(child.stderr, 'warn', append);
+
+    const timer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      void killProcessTree(child, child.pid ?? null);
+      append('error', `[AI CMD TIMEOUT] انتهت مهلة تنفيذ الأمر (${Math.round(timeoutMs / 1000)} ثانية).`);
+      resolve({ exitCode: 124, output, botDir });
+    }, timeoutMs);
+
+    child.on('error', (err) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      append('error', `[AI CMD ERROR] ${err.message}`);
+      resolve({ exitCode: 1, output, botDir });
+    });
+
+    child.on('close', (code) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      params.onLog('system', `[AI CMD DONE] انتهى الأمر (exit code: ${code ?? 'unknown'}).`);
+      resolve({ exitCode: code, output, botDir });
+    });
+  });
 }

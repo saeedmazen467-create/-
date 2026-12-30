@@ -10,6 +10,7 @@ import type {
   AdminBotWithOwner,
   AdminOverviewResponse,
   AdminUserSummary,
+  AiChatMessage,
   AuthMeResponse,
   BillingCycle,
   BotCollaboratorDoc,
@@ -30,7 +31,7 @@ import type {
   RequestType,
   SubscriptionDoc,
 } from './src/types/hosting.ts';
-import { diagnoseBotIssue } from './server/geminiHelper.ts';
+import { chatWithBotEngineer, diagnoseBotIssue } from './server/geminiHelper.ts';
 import {
   getSafeDetectedTokens,
   resolvePrimaryBotToken,
@@ -39,8 +40,10 @@ import {
   deleteBotWorkDir,
   getBotProcessInfo,
   getBotWorkDir,
+  isSafeBotShellCommand,
   isSafeStartCommand,
   runApprovedBotAction,
+  runApprovedShellCommand,
   startBotProcess,
   stopAllBotProcesses,
   stopBotProcess,
@@ -106,6 +109,29 @@ app.use(cookieParser());
 const db = loadDb();
 hydrateSessions(db.sessions);
 const pendingBotActions = new Map<string, PendingBotAction>();
+const aiChatHistories = new Map<string, AiChatMessage[]>();
+
+function appendAiChatMessage(botId: string, msg: AiChatMessage) {
+  const list = aiChatHistories.get(botId) || [];
+  list.push(msg);
+  if (list.length > 60) list.splice(0, list.length - 60);
+  aiChatHistories.set(botId, list);
+  return list;
+}
+
+function updateChatActionStatus(
+  botId: string,
+  actionId: string,
+  status: 'approved' | 'rejected' | 'succeeded' | 'failed',
+) {
+  const list = aiChatHistories.get(botId);
+  if (!list) return;
+  for (const m of list) {
+    if (m.proposedAction?.id === actionId) {
+      m.actionStatus = status;
+    }
+  }
+}
 
 function getSafeBotWorkDir(botId: string): string {
   try {
@@ -1107,6 +1133,7 @@ app.delete('/api/bots/:botId', requireTrustedOrigin, requireAuth, requireActiveS
   }
   await deleteBotWorkDir(bot.id);
   pendingBotActions.delete(bot.id);
+  aiChatHistories.delete(bot.id);
   delete db.bots[bot.id];
   delete db.botFiles[bot.id];
   delete db.botEnvVars[bot.id];
@@ -1618,6 +1645,128 @@ app.post('/api/bots/:botId/ai-diagnose', requireTrustedOrigin, requireAuth, requ
   }
 });
 
+// Interactive Full-Access Approval-Gated AI Chat Engineer
+app.get('/api/bots/:botId/ai-chat', requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms || (!perms.canViewConsole && !perms.canEditFiles)) {
+    res.status(403).json({ error: 'لا تملك صلاحية استخدام شات الذكاء الاصطناعي لهذا البوت.' });
+    return;
+  }
+  res.json({
+    messages: aiChatHistories.get(bot.id) || [],
+    pendingAction: pendingBotActions.get(bot.id) || null,
+    botWorkDir: getSafeBotWorkDir(bot.id),
+  });
+});
+
+app.delete('/api/bots/:botId/ai-chat', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms || (!perms.canViewConsole && !perms.canEditFiles)) {
+    res.status(403).json({ error: 'لا تملك صلاحية مسح سجل المحادثة.' });
+    return;
+  }
+  aiChatHistories.delete(bot.id);
+  res.json({ messages: [] });
+});
+
+app.post('/api/bots/:botId/ai-chat', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, async (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms || (!perms.canViewConsole && !perms.canEditFiles)) {
+    res.status(403).json({ error: 'لا تملك صلاحية التواصل مع الذكاء الاصطناعي لهذا البوت.' });
+    return;
+  }
+  const userMessage = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 2000) : '';
+  if (!userMessage) {
+    res.status(400).json({ error: 'الرسالة فارغة.' });
+    return;
+  }
+
+  const history = aiChatHistories.get(bot.id) || [];
+  const userMsg: AiChatMessage = {
+    id: crypto.randomUUID(),
+    role: 'user',
+    content: userMessage,
+    timestampMs: Date.now(),
+  };
+  appendAiChatMessage(bot.id, userMsg);
+
+  try {
+    const envs = db.botEnvVars[bot.id] || [];
+    const files = db.botFiles[bot.id] || [];
+    const detectedTokens = getSafeDetectedTokens(files);
+    const resolved = resolvePrimaryBotToken(envs, files);
+    const tokenSourceLabel =
+      resolved.source === 'env_panel'
+        ? `panel .env (${resolved.keyName || 'DISCORD_TOKEN'})`
+        : resolved.source === 'file'
+          ? `file ${resolved.filePath}${resolved.jsonPath ? ` -> ${resolved.jsonPath}` : ''}${resolved.label ? ` [${resolved.label}]` : ''}`
+          : undefined;
+
+    const result = await chatWithBotEngineer({
+      botName: bot.name,
+      botStatus: bot.status,
+      runtime: bot.runtime,
+      startCommand: bot.startCommand,
+      botWorkDir: getSafeBotWorkDir(bot.id),
+      hasToken: Boolean(resolved.token),
+      tokenSourceLabel,
+      envKeys: envs.map((e) => e.key),
+      files,
+      logs: db.botLogs[bot.id] || [],
+      detectedTokens,
+      history,
+      userMessage,
+    });
+
+    const assistantMsg: AiChatMessage = {
+      id: crypto.randomUUID(),
+      role: 'assistant',
+      content: result.replyAr,
+      timestampMs: Date.now(),
+      proposedAction: result.proposedAction,
+      actionStatus: result.proposedAction ? 'pending' : undefined,
+    };
+    if (result.proposedAction) {
+      pendingBotActions.set(bot.id, result.proposedAction);
+      appendLogInternal(
+        bot.id,
+        'system',
+        `[AI CHAT] اقترح الذكاء الاصطناعي إجراءً (${result.proposedAction.titleAr}) — بانتظار موافقتك.`,
+      );
+      saveDb();
+    }
+    const messages = appendAiChatMessage(bot.id, assistantMsg);
+    res.json({
+      messages,
+      pendingAction: pendingBotActions.get(bot.id) || null,
+      logs: perms.canViewConsole ? db.botLogs[bot.id] || [] : [],
+    });
+  } catch (err) {
+    console.error('AI chat error:', err);
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'تعذر الاتصال بمهندس الذكاء الاصطناعي حالياً.',
+    });
+  }
+});
+
 // Explicit Approval / Rejection endpoints for AI & Smart Recovery actions
 app.post('/api/bots/:botId/apply-action', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, async (req: AuthedRequest, res) => {
   const ctx = req.authCtx!;
@@ -1646,29 +1795,51 @@ app.post('/api/bots/:botId/apply-action', requireTrustedOrigin, requireAuth, req
   if (
     (action.type === 'npm_install_ignore_scripts' ||
       action.type === 'npm_install_force' ||
-      action.type === 'install_missing_package') &&
+      action.type === 'install_missing_package' ||
+      action.type === 'run_shell_command') &&
     !perms.canManagePackages &&
     !perms.canStart &&
-    !perms.canRestart
+    !perms.canRestart &&
+    !perms.canSendCommands
   ) {
-    res.status(403).json({ error: 'لا تملك صلاحية إدارة الحزم أو تشغيل البوت لتنفيذ هذا الإجراء.' });
+    res.status(403).json({ error: 'لا تملك صلاحية إدارة الحزم أو تنفيذ الأوامر لهذا البوت.' });
     return;
   }
   if (action.type === 'apply_code_fix' && !perms.canEditFiles) {
     res.status(403).json({ error: 'لا تملك صلاحية تعديل الملفات لتطبيق هذا الإصلاح.' });
     return;
   }
+  if (action.type === 'delete_file' && !perms.canDeleteFiles) {
+    res.status(403).json({ error: 'لا تملك صلاحية حذف الملفات.' });
+    return;
+  }
+  if (action.type === 'set_env_var' && !perms.canManageEnv) {
+    res.status(403).json({ error: 'لا تملك صلاحية تعديل متغيرات البيئة.' });
+    return;
+  }
   if (action.type === 'update_start_command' && !perms.canEditSettings) {
     res.status(403).json({ error: 'لا تملك صلاحية تعديل إعدادات التشغيل.' });
     return;
   }
+  if (
+    (action.type === 'start_bot' && !perms.canStart) ||
+    (action.type === 'restart_bot' && !perms.canRestart) ||
+    (action.type === 'stop_bot' && !perms.canStop)
+  ) {
+    res.status(403).json({ error: 'لا تملك صلاحية التحكم في تشغيل/إيقاف البوت.' });
+    return;
+  }
 
   pendingBotActions.delete(bot.id);
+  updateChatActionStatus(bot.id, action.id, 'approved');
   appendLogInternal(
     bot.id,
     'system',
     `[APPROVED] وافق ${ctx.user.username} على تنفيذ: ${action.titleAr} (${action.commandPreview})`,
   );
+
+  let commandOutput = '';
+  let exitCode: number | null = 0;
 
   try {
     const envs = db.botEnvVars[bot.id] || [];
@@ -1686,7 +1857,7 @@ app.post('/api/bots/:botId/apply-action', requireTrustedOrigin, requireAuth, req
       bot.lastStartedAtMs = Date.now();
       bot.updatedAt = Date.now();
       const callbacks = createBotProcessCallbacks(bot.id);
-      await runApprovedBotAction({
+      const started = await runApprovedBotAction({
         action,
         bot,
         files,
@@ -1694,6 +1865,24 @@ app.post('/api/bots/:botId/apply-action', requireTrustedOrigin, requireAuth, req
         resolvedPrimaryToken: resolved.token || undefined,
         ...callbacks,
       });
+      commandOutput = `بدأ تنفيذ الأمر في الخلفية: ${started.commandDisplay}\nتابع النتيجة المباشرة في الكونسول، وبعدها سيشتغل البوت تلقائياً أو سيظهر سبب أي خطأ جديد.`;
+      updateChatActionStatus(bot.id, action.id, 'succeeded');
+    } else if (action.type === 'run_shell_command') {
+      const shellCommand = action.payload.shellCommand?.trim() || '';
+      if (!isSafeBotShellCommand(shellCommand).ok) {
+        throw new Error('الأمر المقترح غير مسموح به لأسباب أمنية.');
+      }
+      const resCmd = await runApprovedShellCommand({
+        botId: bot.id,
+        shellCommand,
+        files,
+        envVars: envs,
+        resolvedPrimaryToken: resolved.token || undefined,
+        onLog: (lvl, msg) => appendLogInternal(bot.id, lvl, msg),
+      });
+      commandOutput = resCmd.output || '(الأمر اكتمل بدون مخرجات نصية)';
+      exitCode = resCmd.exitCode;
+      updateChatActionStatus(bot.id, action.id, resCmd.exitCode === 0 ? 'succeeded' : 'failed');
     } else if (action.type === 'update_start_command') {
       const nextCmd = action.payload.suggestedStartCommand?.trim() || '';
       if (!isSafeStartCommand(nextCmd)) {
@@ -1705,7 +1894,15 @@ app.post('/api/bots/:botId/apply-action', requireTrustedOrigin, requireAuth, req
       bot.updatedAt = Date.now();
       appendLogInternal(bot.id, 'system', `[APPROVED] تم تحديث أمر التشغيل إلى: ${nextCmd}`);
       const launchRes = await launchRealBot(bot);
-      if (!launchRes.started) bot.status = 'error';
+      if (!launchRes.started) {
+        bot.status = 'error';
+        exitCode = 1;
+        commandOutput = launchRes.error || 'فشل التشغيل بعد تحديث الأمر.';
+        updateChatActionStatus(bot.id, action.id, 'failed');
+      } else {
+        commandOutput = `تم تحديث أمر التشغيل إلى: ${nextCmd} وجاري تشغيل البوت.`;
+        updateChatActionStatus(bot.id, action.id, 'succeeded');
+      }
     } else if (action.type === 'apply_code_fix') {
       const targetPath = action.payload.targetFilePath?.trim() || '';
       const fixedContent = action.payload.fixedContent || '';
@@ -1734,11 +1931,84 @@ app.post('/api/bots/:botId/apply-action', requireTrustedOrigin, requireAuth, req
       bot.lastStartedAtMs = Date.now();
       bot.updatedAt = Date.now();
       const launchRes = await launchRealBot(bot);
-      if (!launchRes.started) bot.status = 'error';
+      if (!launchRes.started) {
+        bot.status = 'error';
+        exitCode = 1;
+        commandOutput = `تم حفظ ${targetPath} لكن تعذر التشغيل: ${launchRes.error || ''}`;
+        updateChatActionStatus(bot.id, action.id, 'failed');
+      } else {
+        commandOutput = `تم حفظ ${targetPath} بنجاح وإعادة تشغيل البوت.`;
+        updateChatActionStatus(bot.id, action.id, 'succeeded');
+      }
+    } else if (action.type === 'delete_file') {
+      const targetPath = action.payload.targetFilePath?.trim() || '';
+      if (validateFilePath(targetPath)) {
+        throw new Error('مسار الملف غير صالح.');
+      }
+      db.botFiles[bot.id] = (db.botFiles[bot.id] || []).filter((f) => f.path !== targetPath);
+      appendLogInternal(bot.id, 'system', `[APPROVED] تم حذف الملف ${targetPath}.`);
+      commandOutput = `تم حذف الملف ${targetPath} بنجاح.`;
+      updateChatActionStatus(bot.id, action.id, 'succeeded');
+    } else if (action.type === 'set_env_var') {
+      const key = action.payload.envKey?.trim().toUpperCase() || '';
+      const err = validateEnvKey(key);
+      if (err) throw new Error(err);
+      const value = action.payload.envValue || '';
+      const list = (db.botEnvVars[bot.id] ??= []);
+      const idx = list.findIndex((e) => e.key === key);
+      const entry: BotEnvVarDoc = {
+        id: key,
+        key,
+        value,
+        isSecret: Boolean(action.payload.envIsSecret),
+        updatedAt: Date.now(),
+      };
+      if (idx >= 0) list[idx] = entry;
+      else list.push(entry);
+      commandOutput = `تم حفظ المتغير ${key} في .env بنجاح.`;
+      updateChatActionStatus(bot.id, action.id, 'succeeded');
+    } else if (action.type === 'stop_bot') {
+      await stopBotProcess(bot.id);
+      bot.status = 'offline';
+      bot.pingMs = 0;
+      bot.uptimeSeconds = 0;
+      bot.updatedAt = Date.now();
+      commandOutput = 'تم إيقاف البوت بأمان.';
+      updateChatActionStatus(bot.id, action.id, 'succeeded');
+    } else if (action.type === 'start_bot' || action.type === 'restart_bot') {
+      bot.status = 'online';
+      bot.pingMs = 0;
+      bot.uptimeSeconds = 0;
+      bot.lastStartedAtMs = Date.now();
+      bot.updatedAt = Date.now();
+      const launchRes = await launchRealBot(bot);
+      if (!launchRes.started) {
+        bot.status = 'error';
+        exitCode = 1;
+        commandOutput = launchRes.error || 'تعذر تشغيل البوت.';
+        updateChatActionStatus(bot.id, action.id, 'failed');
+      } else {
+        commandOutput = 'تم بدء تشغيل البوت فعلياً على السيرفر — راقب السجلات المباشرة.';
+        updateChatActionStatus(bot.id, action.id, 'succeeded');
+      }
     }
+
+    appendAiChatMessage(bot.id, {
+      id: crypto.randomUUID(),
+      role: 'system',
+      content: `نتيجة تنفيذ "${action.titleAr}"`,
+      timestampMs: Date.now(),
+      commandOutput,
+      exitCode,
+    });
 
     saveDb();
     const procInfo = getBotProcessInfo(bot.id);
+    const rawEnvs = db.botEnvVars[bot.id] || [];
+    const safeEnvs = perms.canManageEnv
+      ? rawEnvs
+      : rawEnvs.map((e) => ({ ...e, value: e.isSecret ? '' : e.value }));
+
     res.json({
       ok: true,
       bot: {
@@ -1748,12 +2018,24 @@ app.post('/api/bots/:botId/apply-action', requireTrustedOrigin, requireAuth, req
         myPermissions: perms,
       },
       files: db.botFiles[bot.id] || [],
+      envVars: safeEnvs,
       logs: perms.canViewConsole ? db.botLogs[bot.id] || [] : [],
       pendingAction: pendingBotActions.get(bot.id) || null,
+      chatMessages: aiChatHistories.get(bot.id) || [],
+      actionResult: { exitCode, output: commandOutput },
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'تعذر تنفيذ الإجراء الموافق عليه.';
+    updateChatActionStatus(bot.id, action.id, 'failed');
     appendLogInternal(bot.id, 'error', `[APPROVED ERROR] ${msg}`);
+    appendAiChatMessage(bot.id, {
+      id: crypto.randomUUID(),
+      role: 'system',
+      content: `فشل تنفيذ "${action.titleAr}": ${msg}`,
+      timestampMs: Date.now(),
+      exitCode: 1,
+      commandOutput: msg,
+    });
     bot.status = 'error';
     bot.updatedAt = Date.now();
     saveDb();
@@ -1776,17 +2058,25 @@ app.post('/api/bots/:botId/reject-action', requireTrustedOrigin, requireAuth, re
   const action = pendingBotActions.get(bot.id);
   if (action) {
     pendingBotActions.delete(bot.id);
+    updateChatActionStatus(bot.id, action.id, 'rejected');
     appendLogInternal(
       bot.id,
       'system',
       `[ACTION REJECTED] رفض ${ctx.user.username} تنفيذ الإجراء المقترح (${action.titleAr}) — لم يتم تغيير أي ملف أو أمر.`,
     );
+    appendAiChatMessage(bot.id, {
+      id: crypto.randomUUID(),
+      role: 'system',
+      content: `تم رفض الإجراء "${action.titleAr}" ولم يتم تغيير أي شيء.`,
+      timestampMs: Date.now(),
+    });
     saveDb();
   }
   res.json({
     ok: true,
     logs: perms.canViewConsole ? db.botLogs[bot.id] || [] : [],
     pendingAction: null,
+    chatMessages: aiChatHistories.get(bot.id) || [],
   });
 });
 
