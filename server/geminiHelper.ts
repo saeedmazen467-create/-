@@ -105,20 +105,22 @@ export async function diagnoseBotIssue(input: DiagnoseInput): Promise<AiDiagnosi
   const detectedTokens = input.detectedTokens ?? getSafeDetectedTokens(input.files);
 
   const recentLogs = input.logs
-    .slice(-45)
+    .slice(-80)
     .map((l) => `[${l.level.toUpperCase()}] ${redactTextSecrets(l.message)}`)
     .join('\n');
 
   const safeFiles = input.files
     .filter((f) => !shouldSkipScanFile(f.path))
     .sort((a, b) => filePriority(a.path) - filePriority(b.path))
-    .slice(0, 12)
-    .map((f) => `--- FILE: ${f.path} (${f.language}) ---\n${redactTextSecrets(f.content.slice(0, 6000))}`)
+    .slice(0, 15)
+    .map((f) => `--- FILE: ${f.path} (${f.language}) ---\n${redactTextSecrets(f.content.slice(0, 7000))}`)
     .join('\n\n');
 
   const prompt = [
     `Bot Name: ${input.botName}`,
     `Runtime: ${input.runtime}`,
+    `Host OS: ${process.platform} (${process.arch})`,
+    `Host Node.js Version: ${process.version}`,
     `Start Command: ${input.startCommand}`,
     `Token available (from panel .env OR detected in files): ${input.hasToken ? `YES (${input.tokenSourceLabel || 'detected'})` : 'NO (MISSING)'}`,
     `Panel Environment Variable Keys (values hidden): ${input.envKeys.join(', ') || 'none'}`,
@@ -137,11 +139,12 @@ export async function diagnoseBotIssue(input: DiagnoseInput): Promise<AiDiagnosi
     .join('\n');
 
   const systemInstruction = [
-    'You are an expert Discord bot hosting engineer for Q1 Host.',
+    'You are a senior Discord bot hosting & DevOps engineer for Q1 Host.',
+    'You have deep expertise diagnosing Node.js/Python Discord bots on Windows Server and Linux, including multi-bot config.json setups, npm postinstall script failures (such as @distube/yt-dlp/script/download.js on Windows/Node 26, ffmpeg-static, opusscript/@discordjs/opus), voice playback errors, missing modules, invalid JSON, bad start commands, and Discord Gateway Intents.',
     'IMPORTANT: Users do NOT have to put tokens inside the website .env panel! Projects often store one or MULTIPLE tokens directly inside files such as config.json (e.g. "bots": [{ "name": "Music 1", "token": "..." }]), settings.json, a project .env file, or source code.',
     'Secret values are replaced with <REDACTED_TOKEN:...> which means a REAL token IS present there — do NOT treat <REDACTED_TOKEN:...> as an invalid or missing token, and NEVER ask the user to move working tokens into .env.',
     'NEVER output a code fix that modifies a file containing <REDACTED_TOKEN:...>, because applying it would overwrite the user real token with redacted text!',
-    'In clear Arabic: explicitly list which files/keys/bot names hold tokens (e.g., config.json -> bots[0].token for Music 1), verify whether the code properly loads them, and identify any actual startup bug, missing entry file, bad JSON syntax, or placeholder token.',
+    'In clear, direct Arabic: give the exact root cause, mention every detected token location safely (file/label/jsonPath), recommend exact commands or code fixes (e.g., --ignore-scripts or fixing package.json/entry command), and set suggestedFix.hasCodeFix=true with the FULL fixed file content whenever a clean safe file fix solves the bug.',
     'Respond ONLY in valid JSON matching the schema.',
   ].join(' ');
 

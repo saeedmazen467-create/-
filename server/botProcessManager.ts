@@ -458,6 +458,23 @@ export async function deleteBotWorkDir(botId: string): Promise<void> {
   }
 }
 
+export function extractMissingModuleName(stderrText: string): string | null {
+  const regex = /Cannot find (?:module|package) ['"]([^'"]+)['"]/i;
+  const m = stderrText.match(regex);
+  if (!m) return null;
+  const pkg = m[1].trim();
+  if (!pkg || pkg.startsWith('.') || pkg.startsWith('/') || pkg.includes('\\') || pkg.includes('node:')) {
+    return null;
+  }
+  // Keep only package root name (e.g., "@scope/pkg/sub" -> "@scope/pkg", "lodash/fp" -> "lodash")
+  const parts = pkg.split('/');
+  const rootName = pkg.startsWith('@') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+  if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i.test(rootName)) {
+    return null;
+  }
+  return rootName;
+}
+
 export interface StartBotProcessParams {
   bot: DiscordBotDoc;
   files: BotFileDoc[];
@@ -501,6 +518,48 @@ export async function startBotProcess(params: StartBotProcessParams): Promise<{
   };
   runningBots.set(bot.id, entry);
 
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  let autoFixAttempts = 0;
+  const MAX_AUTO_FIX_ATTEMPTS = 2;
+
+  const runNpmCommand = (
+    args: string[],
+    label: string,
+    onDone: (code: number | null, outputText: string) => void,
+  ) => {
+    if (entry.stopping || runningBots.get(bot.id) !== entry) return;
+    entry.installing = true;
+    onLog('system', label);
+    let captured = '';
+    const installer = spawn(npmCmd, args, {
+      cwd: botDir,
+      env,
+      shell: process.platform === 'win32',
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    entry.proc = installer;
+    entry.pid = installer.pid ?? null;
+    pipeLines(installer.stdout, 'info', (lvl, msg) => {
+      captured += `\n${msg}`;
+      if (captured.length > 8000) captured = captured.slice(-8000);
+      onLog(lvl, msg);
+    });
+    pipeLines(installer.stderr, 'warn', (lvl, msg) => {
+      captured += `\n${msg}`;
+      if (captured.length > 8000) captured = captured.slice(-8000);
+      onLog(lvl, msg);
+    });
+    installer.on('error', (err) => {
+      captured += `\n${err.message}`;
+      onLog('error', `[NPM ERROR] تعذر تشغيل npm: ${err.message}`);
+    });
+    installer.on('close', (code) => {
+      onDone(code, captured);
+    });
+  };
+
   const launchActualBot = () => {
     if (entry.stopping || runningBots.get(bot.id) !== entry) return;
     entry.installing = false;
@@ -528,8 +587,13 @@ export async function startBotProcess(params: StartBotProcessParams): Promise<{
     entry.proc = child;
     entry.pid = child.pid ?? null;
 
+    let recentStderr = '';
     pipeLines(child.stdout, 'info', onLog);
-    pipeLines(child.stderr, 'error', onLog);
+    pipeLines(child.stderr, 'error', (lvl, msg) => {
+      recentStderr += `\n${msg}`;
+      if (recentStderr.length > 6000) recentStderr = recentStderr.slice(-6000);
+      onLog(lvl, msg);
+    });
 
     child.on('error', (err) => {
       onLog('error', `[PROCESS ERROR] ${redactTextSecrets(err.message)}`);
@@ -537,6 +601,32 @@ export async function startBotProcess(params: StartBotProcessParams): Promise<{
 
     child.on('close', (code, signal) => {
       const wasManual = entry.stopping;
+      if (!wasManual && code !== 0 && bot.runtime !== 'python312' && autoFixAttempts < MAX_AUTO_FIX_ATTEMPTS) {
+        const missingPkg = extractMissingModuleName(recentStderr);
+        if (missingPkg) {
+          autoFixAttempts++;
+          runNpmCommand(
+            ['install', missingPkg, '--no-audit', '--no-fund', '--legacy-peer-deps', '--ignore-scripts'],
+            `[AUTO-FIX] اكتشفت حزمة ناقصة (${missingPkg}) — جاري تثبيتها تلقائياً وإعادة التشغيل (${autoFixAttempts}/${MAX_AUTO_FIX_ATTEMPTS})...`,
+            (installCode) => {
+              if (entry.stopping || runningBots.get(bot.id) !== entry) {
+                onExit(installCode, null, true);
+                return;
+              }
+              if (installCode === 0) {
+                onLog('system', `[AUTO-FIX] تم تثبيت ${missingPkg} بنجاح — إعادة تشغيل البوت الآن...`);
+                launchActualBot();
+              } else {
+                runningBots.delete(bot.id);
+                onLog('error', `[AUTO-FIX] تعذر تثبيت الحزمة الناقصة ${missingPkg}.`);
+                onExit(code, signal, false);
+              }
+            },
+          );
+          return;
+        }
+      }
+
       if (runningBots.get(bot.id) === entry) {
         runningBots.delete(bot.id);
       }
@@ -544,41 +634,62 @@ export async function startBotProcess(params: StartBotProcessParams): Promise<{
     });
   };
 
+  // Self-healing 3-stage dependency installer:
+  // 1) --legacy-peer-deps
+  // 2) --legacy-peer-deps --ignore-scripts (fixes @distube/yt-dlp/script/download.js failures on Windows/Node 26!)
+  // 3) --force --ignore-scripts
+  const runSelfHealingInstall = (missingDeps: string[]) => {
+    const stages = [
+      {
+        args: ['install', '--no-audit', '--no-fund', '--legacy-peer-deps'],
+        label: `[NPM] جاري تثبيت الحزم المطلوبة (${missingDeps.slice(0, 6).join('، ')}${missingDeps.length > 6 ? '...' : ''})...`,
+      },
+      {
+        args: ['install', '--no-audit', '--no-fund', '--legacy-peer-deps', '--ignore-scripts'],
+        label: '[AUTO-FIX] فشل سكربت ما بعد التثبيت (مثل yt-dlp/native scripts) — جاري إعادة التثبيت تلقائياً مع --ignore-scripts...',
+      },
+      {
+        args: ['install', '--no-audit', '--no-fund', '--force', '--ignore-scripts'],
+        label: '[AUTO-FIX] محاولة أخيرة تلقائية لتجاوز تعارض الحزم (--force --ignore-scripts)...',
+      },
+    ];
+
+    const attempt = (idx: number) => {
+      const stage = stages[idx];
+      runNpmCommand(stage.args, stage.label, (code, outText) => {
+        if (entry.stopping || runningBots.get(bot.id) !== entry) {
+          onExit(code, null, true);
+          return;
+        }
+        if (code === 0) {
+          if (idx > 0) {
+            onLog('system', '[AUTO-FIX] تم إصلاح التثبيت وتخطي السكربتات المتعطلة بنجاح! جاري تشغيل البوت...');
+          } else {
+            onLog('system', '[NPM] تم تثبيت الحزم بنجاح — جاري تشغيل البوت الآن...');
+          }
+          if (/yt-dlp/i.test(outText) && fs.existsSync(path.join(botDir, 'fix-ytdlp.js'))) {
+            onLog('system', '[AUTO-HINT] تم العثور على fix-ytdlp.js — سيتم تشغيل البوت مباشرة.');
+          }
+          launchActualBot();
+          return;
+        }
+        if (idx + 1 < stages.length) {
+          attempt(idx + 1);
+          return;
+        }
+        runningBots.delete(bot.id);
+        onLog('error', `[NPM ERROR] فشلت جميع محاولات التثبيت التلقائية (exit code ${code}).`);
+        onExit(code, null, false);
+      });
+    };
+
+    attempt(0);
+  };
+
   // Install missing Node dependencies automatically in background so HTTP response returns immediately
   const missingDeps = getMissingNodeDependencies(botDir, bot.runtime);
   if (missingDeps.length > 0) {
-    entry.installing = true;
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    onLog('system', `[NPM] جاري تثبيت الحزم المطلوبة (${missingDeps.slice(0, 6).join('، ')}${missingDeps.length > 6 ? '...' : ''})...`);
-    const installer = spawn(npmCmd, ['install', '--no-audit', '--no-fund', '--legacy-peer-deps'], {
-      cwd: botDir,
-      env,
-      shell: process.platform === 'win32',
-      detached: process.platform !== 'win32',
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    entry.proc = installer;
-    entry.pid = installer.pid ?? null;
-    pipeLines(installer.stdout, 'info', onLog);
-    pipeLines(installer.stderr, 'warn', onLog);
-    installer.on('error', (err) => {
-      onLog('error', `[NPM ERROR] تعذر تشغيل npm install: ${err.message}`);
-    });
-    installer.on('close', (code) => {
-      if (entry.stopping || runningBots.get(bot.id) !== entry) {
-        onExit(code, null, true);
-        return;
-      }
-      if (code !== 0) {
-        runningBots.delete(bot.id);
-        onLog('error', `[NPM ERROR] فشل تثبيت الحزم (exit code ${code}).`);
-        onExit(code, null, false);
-        return;
-      }
-      onLog('system', '[NPM] تم تثبيت الحزم بنجاح — جاري تشغيل البوت الآن...');
-      launchActualBot();
-    });
+    runSelfHealingInstall(missingDeps);
   } else {
     launchActualBot();
   }

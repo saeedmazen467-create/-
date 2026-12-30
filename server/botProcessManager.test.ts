@@ -7,11 +7,21 @@ import type { BotEnvVarDoc, BotFileDoc } from '../src/types/hosting.ts';
 import {
   autoDetectStartCommand,
   buildIsolatedBotEnv,
+  extractMissingModuleName,
   getBotWorkDir,
   isSafeBotRelativePath,
   materializeBotFiles,
   resolveStartSpec,
 } from './botProcessManager.ts';
+
+test('extractMissingModuleName handles regular, scoped, and skips local/unsafe paths', () => {
+  assert.equal(extractMissingModuleName("Error: Cannot find module 'discord.js'"), 'discord.js');
+  assert.equal(extractMissingModuleName("Error: Cannot find module '@distube/yt-dlp/dist/index'"), '@distube/yt-dlp');
+  assert.equal(extractMissingModuleName("Error: Cannot find package 'ffmpeg-static'"), 'ffmpeg-static');
+  assert.equal(extractMissingModuleName("Error: Cannot find module './config.json'"), null);
+  assert.equal(extractMissingModuleName("Error: Cannot find module 'node:fs'"), null);
+  assert.equal(extractMissingModuleName("Error: Cannot find module 'evil; rm -rf /'"), null);
+});
 
 test('autoDetectStartCommand reads package.json, start.bat, or falls back to index.js', () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'q1host-auto-'));
