@@ -279,6 +279,7 @@ export function fetchBotAiChatApi(botId: string): Promise<{
 export function sendBotAiChatApi(
   botId: string,
   message: string,
+  images?: Array<{ dataUrl: string; name?: string }>,
 ): Promise<{
   messages: AiChatMessage[];
   pendingAction?: PendingBotAction | null;
@@ -286,7 +287,7 @@ export function sendBotAiChatApi(
 }> {
   return apiRequest(`/api/bots/${encodeURIComponent(botId)}/ai-chat`, {
     method: 'POST',
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ message, images }),
   });
 }
 

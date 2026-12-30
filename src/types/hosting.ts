@@ -194,11 +194,19 @@ export interface PendingBotAction {
   createdAtMs: number;
 }
 
+export interface AiChatAttachment {
+  id: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  dataUrl: string;
+  name?: string;
+}
+
 export interface AiChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   timestampMs: number;
+  attachments?: AiChatAttachment[];
   proposedAction?: PendingBotAction | null;
   actionStatus?: 'pending' | 'approved' | 'rejected' | 'succeeded' | 'failed';
   commandOutput?: string;

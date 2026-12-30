@@ -65,9 +65,13 @@ function parseRetryDelayMs(err: unknown): number {
   return 15 * 60 * 1000;
 }
 
+type GeminiInputBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mime_type: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; data: string };
+
 async function callGeminiJsonWithFallback(params: {
   ai: GoogleGenAI;
-  input: string;
+  input: string | GeminiInputBlock[];
   systemInstruction: string;
   schema: Record<string, unknown>;
 }) {
@@ -567,6 +571,11 @@ const CHAT_SCHEMA = {
   required: ['replyAr', 'action'],
 } as const;
 
+export interface AiChatImageInput {
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+  data: string;
+}
+
 export interface ChatEngineerInput {
   botName: string;
   botStatus: string;
@@ -581,6 +590,7 @@ export interface ChatEngineerInput {
   detectedTokens?: DetectedTokenLocation[];
   history: AiChatMessage[];
   userMessage: string;
+  images?: AiChatImageInput[];
 }
 
 interface RawChatJson {
@@ -774,8 +784,9 @@ export async function chatWithBotEngineer(input: ChatEngineerInput): Promise<{
     .slice(-16)
     .map((m) => {
       const who = m.role === 'user' ? 'USER' : m.role === 'assistant' ? 'AI' : 'SYSTEM_RESULT';
+      const imgNote = m.attachments?.length ? ` [أرفق المستخدم ${m.attachments.length} صورة]` : '';
       const extra = m.commandOutput ? `\n[OUTPUT exit=${m.exitCode ?? '?'}]\n${redactTextSecrets(m.commandOutput.slice(-2500))}` : '';
-      return `${who}: ${redactTextSecrets(m.content)}${extra}`;
+      return `${who}: ${redactTextSecrets(m.content)}${imgNote}${extra}`;
     })
     .join('\n\n');
 
@@ -825,13 +836,26 @@ export async function chatWithBotEngineer(input: ChatEngineerInput): Promise<{
     'ALWAYS explain clearly in replyAr AND in action.whatWillHappenAr what you found and EXACTLY what will happen when the user clicks Approve.',
     'If the bot needs a library installed or a command run right now, propose the single best next action directly so the user can approve with one click!',
     'If `node node_modules/ffmpeg-static/install.js` prints `ffmpeg is installed already.` yet the bot still says `ffmpeg is not installed`, inspect the actual binary size/version (`node -e "const p=require(\'ffmpeg-static\');const fs=require(\'fs\');console.log(p,fs.existsSync(p)?fs.statSync(p).size:\'missing\')"`), check the bot code/library expecting ffmpeg (e.g. DisTube/ytdl/fluent-ffmpeg), or restart the bot after install.',
+    'If the user attaches screenshots (Discord error messages, console logs, PowerShell outputs, VPS screens), read EVERY detail and path visible in the image carefully and use it to diagnose and propose the best approval-gated action!',
     'Remember: tokens shown as <REDACTED_TOKEN:...> ARE real working tokens — do NOT tell the user their token is missing or broken just because it is redacted.',
     'Respond ONLY in valid JSON matching the schema.',
   ].join(' ');
 
+  const multimodalInput: string | GeminiInputBlock[] =
+    input.images && input.images.length > 0
+      ? [
+          ...input.images.map((img) => ({
+            type: 'image' as const,
+            mime_type: img.mimeType,
+            data: img.data,
+          })),
+          { type: 'text' as const, text: prompt },
+        ]
+      : prompt;
+
   const interaction = await callGeminiJsonWithFallback({
     ai,
-    input: prompt,
+    input: multimodalInput,
     systemInstruction,
     schema: CHAT_SCHEMA as unknown as Record<string, unknown>,
   });

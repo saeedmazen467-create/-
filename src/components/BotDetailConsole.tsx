@@ -16,6 +16,7 @@ import {
   FilePlus2,
   FolderPlus,
   History,
+  ImagePlus,
   KeyRound,
   Lock,
   MessageSquare,
@@ -36,6 +37,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiChatAttachment,
   AiChatMessage,
   AiDiagnosisResponse,
   BotCollaboratorDoc,
@@ -205,9 +207,13 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
   // Interactive AI Chat Engineer state
   const [chatMessages, setChatMessages] = useState<AiChatMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
+  const [chatImages, setChatImages] = useState<AiChatAttachment[]>([]);
+  const [chatDragOver, setChatDragOver] = useState(false);
+  const [zoomedChatImage, setZoomedChatImage] = useState<string | null>(null);
   const [chatSending, setChatSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatImageInputRef = useRef<HTMLInputElement | null>(null);
 
   const isPython = bot.runtime === 'python312';
 
@@ -463,26 +469,141 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
     }
   };
 
+  const compressImageToAttachment = (file: File): Promise<AiChatAttachment> =>
+    new Promise((resolve, reject) => {
+      const allowed: Array<AiChatAttachment['mimeType']> = [
+        'image/png',
+        'image/jpeg',
+        'image/webp',
+        'image/gif',
+      ];
+      if (!allowed.includes(file.type as AiChatAttachment['mimeType'])) {
+        reject(new Error('الصيغ المدعومة للصور هي PNG و JPG و WEBP و GIF فقط.'));
+        return;
+      }
+      if (file.size > 15 * 1024 * 1024) {
+        reject(new Error('حجم الصورة كبير جداً (الحد الأقصى 15MB قبل الضغط).'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('تعذر قراءة ملف الصورة.'));
+      reader.onload = () => {
+        const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+        if (!rawDataUrl) {
+          reject(new Error('تعذر قراءة محتوى الصورة.'));
+          return;
+        }
+        // Keep animated/small GIFs and compact PNGs as-is
+        if (file.type === 'image/gif' || file.size <= 350 * 1024) {
+          resolve({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            mimeType: file.type as AiChatAttachment['mimeType'],
+            dataUrl: rawDataUrl,
+            name: file.name.slice(0, 80),
+          });
+          return;
+        }
+        const img = new Image();
+        img.onerror = () => reject(new Error('تعذر معالجة الصورة المرفوعة.'));
+        img.onload = () => {
+          const maxDim = 1600;
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            const scale = Math.min(maxDim / width, maxDim / height);
+            width = Math.max(1, Math.round(width * scale));
+            height = Math.max(1, Math.round(height * scale));
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx2d = canvas.getContext('2d');
+          if (!ctx2d) {
+            resolve({
+              id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              mimeType: file.type as AiChatAttachment['mimeType'],
+              dataUrl: rawDataUrl,
+              name: file.name.slice(0, 80),
+            });
+            return;
+          }
+          ctx2d.drawImage(img, 0, 0, width, height);
+          const outUrl = canvas.toDataURL('image/jpeg', 0.84);
+          resolve({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            mimeType: 'image/jpeg',
+            dataUrl: outUrl,
+            name: file.name.slice(0, 80),
+          });
+        };
+        img.src = rawDataUrl;
+      };
+      reader.readAsDataURL(file);
+    });
+
+  const handleAddChatImages = async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
+    if (incoming.length === 0) return;
+    const remaining = 4 - chatImages.length;
+    if (remaining <= 0) {
+      setChatError('يمكنك إرفاق 4 صور كحد أقصى في الرسالة الواحدة.');
+      return;
+    }
+    setChatError(null);
+    const added: AiChatAttachment[] = [];
+    for (const file of incoming.slice(0, remaining)) {
+      try {
+        added.push(await compressImageToAttachment(file));
+      } catch (err) {
+        setChatError(err instanceof Error ? err.message : 'تعذر إضافة الصورة.');
+      }
+    }
+    if (added.length > 0) {
+      setChatImages((prev) => [...prev, ...added].slice(0, 4));
+    }
+  };
+
   const handleSendChatMessage = async (presetText?: string) => {
-    const text = (presetText ?? chatInput).trim();
-    if (!text || chatSending) return;
+    const rawText = (presetText ?? chatInput).trim();
+    const pendingImages = presetText ? [] : chatImages;
+    if ((!rawText && pendingImages.length === 0) || chatSending) return;
+    const text =
+      rawText || 'افحص الصورة المرفقة وحدد سبب المشكلة بدقة واقترح الحل المناسب.';
     setChatSending(true);
     setChatError(null);
-    if (!presetText) setChatInput('');
+    if (!presetText) {
+      setChatInput('');
+      setChatImages([]);
+    }
     setActiveTab('ai_chat');
-    // Optimistically show user message
+    // Optimistically show user message with attached image thumbnails
     const optimisticId = `tmp-${Date.now()}`;
     setChatMessages((prev) => [
       ...prev,
-      { id: optimisticId, role: 'user', content: text, timestampMs: Date.now() },
+      {
+        id: optimisticId,
+        role: 'user',
+        content: text,
+        timestampMs: Date.now(),
+        attachments: pendingImages.length > 0 ? pendingImages : undefined,
+      },
     ]);
     try {
-      const res = await sendBotAiChatApi(bot.id, text);
+      const res = await sendBotAiChatApi(
+        bot.id,
+        text,
+        pendingImages.length > 0
+          ? pendingImages.map((img) => ({ dataUrl: img.dataUrl, name: img.name }))
+          : undefined,
+      );
       setChatMessages(res.messages);
       setPendingAction(res.pendingAction || null);
       if (res.logs?.length) setLogs(res.logs);
     } catch (err) {
       setChatMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+      if (!presetText && pendingImages.length > 0) {
+        setChatImages(pendingImages);
+        if (rawText) setChatInput(rawText);
+      }
       setChatError(err instanceof Error ? err.message : 'تعذر إرسال الرسالة للذكاء الاصطناعي.');
     } finally {
       setChatSending(false);
@@ -1151,14 +1272,32 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
 
         {/* ================= TAB: INTERACTIVE AI ENGINEER CHAT ================= */}
         {activeTab === 'ai_chat' && (
-          <div className="bg-[#11151E] border border-[#1E2534] rounded-xl overflow-hidden flex flex-col">
+          <div
+            onDragOver={(e) => {
+              if (Array.from(e.dataTransfer.types).includes('Files')) {
+                e.preventDefault();
+                setChatDragOver(true);
+              }
+            }}
+            onDragLeave={() => setChatDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setChatDragOver(false);
+              if (e.dataTransfer.files?.length) {
+                void handleAddChatImages(e.dataTransfer.files);
+              }
+            }}
+            className={`bg-[#11151E] border rounded-xl overflow-hidden flex flex-col transition-colors ${
+              chatDragOver ? 'border-blue-400 ring-2 ring-blue-500/30' : 'border-[#1E2534]'
+            }`}
+          >
             <div className="px-4 py-3 border-b border-[#1E2534] flex flex-wrap items-center justify-between gap-2 bg-[#0D121D]">
               <div className="flex items-center gap-2.5">
                 <Sparkles className="w-4 h-4 text-blue-400" />
                 <div>
                   <h2 className="text-sm font-bold text-white">مهندس الذكاء الاصطناعي (شات مباشر مع صلاحيات كاملة بموافقتك)</h2>
                   <p className="text-[11px] text-slate-400">
-                    يقرأ جميع السجلات والملفات وحالة node_modules، ويقترح أوامر وتعديلات وتثبيت مكتبات — ولا ينفذ شيئاً قبل موافقتك.
+                    يقرأ جميع السجلات والملفات والصور التي ترفعها (سكرين شوت للأخطاء)، ويقترح أوامر وتعديلات وتثبيت مكتبات — ولا ينفذ شيئاً قبل موافقتك.
                   </p>
                 </div>
               </div>
@@ -1271,6 +1410,25 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
                             : 'bg-[#121927] border border-[#223047] text-slate-100'
                         }`}
                       >
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {msg.attachments.map((att) => (
+                              <button
+                                key={att.id}
+                                type="button"
+                                onClick={() => setZoomedChatImage(att.dataUrl)}
+                                className="group relative rounded-lg overflow-hidden border border-white/20 hover:border-white/50 bg-black/30 cursor-pointer"
+                                title="اضغط لتكبير الصورة"
+                              >
+                                <img
+                                  src={att.dataUrl}
+                                  alt={att.name || 'صورة مرفقة'}
+                                  className="w-24 h-24 sm:w-28 sm:h-28 object-cover block"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         <p className="whitespace-pre-wrap">{msg.content}</p>
 
                         {msg.proposedAction && (
@@ -1356,31 +1514,118 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
               <div ref={chatEndRef} />
             </div>
 
+            {/* Attached Image Previews */}
+            {chatImages.length > 0 && (
+              <div className="px-3 pt-2.5 pb-1 bg-[#0B0F17] border-t border-[#1E2534] flex flex-wrap gap-2 items-center">
+                {chatImages.map((img) => (
+                  <div
+                    key={img.id}
+                    className="relative w-16 h-16 rounded-lg overflow-hidden border border-blue-500/40 bg-[#111724] shrink-0"
+                  >
+                    <img
+                      src={img.dataUrl}
+                      alt={img.name || 'صورة مرفقة'}
+                      className="w-full h-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChatImages((prev) => prev.filter((item) => item.id !== img.id))
+                      }
+                      aria-label="إزالة الصورة"
+                      className="absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-black/80 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+                <span className="text-[10px] text-slate-400">
+                  {chatImages.length}/4 صور مرفقة
+                </span>
+              </div>
+            )}
+
             {/* Chat Input */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void handleSendChatMessage();
               }}
-              className="p-3 border-t border-[#1E2534] bg-[#0B0F17] flex items-center gap-2"
+              className={`p-3 bg-[#0B0F17] flex items-center gap-2 ${
+                chatImages.length === 0 ? 'border-t border-[#1E2534]' : ''
+              }`}
             >
+              <input
+                ref={chatImageInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    void handleAddChatImages(e.target.files);
+                  }
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                disabled={chatSending || chatImages.length >= 4}
+                onClick={() => chatImageInputRef.current?.click()}
+                title="إرفاق صورة أو سكرين شوت (حتى 4 صور)"
+                aria-label="إرفاق صورة"
+                className="inline-flex items-center justify-center w-10 h-10 rounded-lg bg-[#141C2B] hover:bg-[#1E2A42] border border-[#243047] text-blue-300 disabled:opacity-40 cursor-pointer shrink-0 transition-colors"
+              >
+                <ImagePlus className="w-4 h-4" />
+              </button>
               <input
                 type="text"
                 disabled={chatSending}
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
-                placeholder="اكتب مشكلتك أو اطلب من الذكاء تثبيت مكتبة / تعديل ملف / تشغيل أمر..."
+                onPaste={(e) => {
+                  const files = Array.from(e.clipboardData?.files || []).filter((f) =>
+                    f.type.startsWith('image/'),
+                  );
+                  if (files.length > 0) {
+                    e.preventDefault();
+                    void handleAddChatImages(files);
+                  }
+                }}
+                placeholder="اكتب مشكلتك أو الصق/ارفع صورة الخطأ..."
                 className="flex-1 bg-[#111724] border border-[#243047] rounded-lg px-3.5 py-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500 disabled:opacity-50"
               />
               <button
                 type="submit"
-                disabled={chatSending || !chatInput.trim()}
+                disabled={chatSending || (!chatInput.trim() && chatImages.length === 0)}
                 className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer shrink-0"
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>إرسال</span>
               </button>
             </form>
+
+            {zoomedChatImage && (
+              <div
+                onClick={() => setZoomedChatImage(null)}
+                className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
+              >
+                <button
+                  type="button"
+                  onClick={() => setZoomedChatImage(null)}
+                  aria-label="إغلاق"
+                  className="fixed top-4 left-4 w-9 h-9 rounded-full bg-[#111724] border border-[#2A3447] text-white flex items-center justify-center cursor-pointer hover:bg-red-600/80"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+                <img
+                  src={zoomedChatImage}
+                  alt="معاينة الصورة"
+                  onClick={(e) => e.stopPropagation()}
+                  className="max-w-full max-h-[90vh] rounded-xl border border-[#2A3447] shadow-2xl"
+                />
+              </div>
+            )}
           </div>
         )}
         {/* ================= TAB: FILE MANAGER & IDE EDITOR ================= */}

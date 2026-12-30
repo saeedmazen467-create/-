@@ -10,6 +10,7 @@ import type {
   AdminBotWithOwner,
   AdminOverviewResponse,
   AdminUserSummary,
+  AiChatAttachment,
   AiChatMessage,
   AuthMeResponse,
   BillingCycle,
@@ -103,7 +104,14 @@ const DISCORD_SCOPE = 'identify email';
 const app = express();
 // CRITICAL: AI Studio proxy terminates TLS and forwards X-Forwarded-Proto: https.
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '1mb' }));
+const defaultJsonParser = express.json({ limit: '1mb' });
+const aiChatJsonParser = express.json({ limit: '12mb' });
+app.use((req, res, next) => {
+  if (req.method === 'POST' && /^\/api\/bots\/[^/]+\/ai-chat$/.test(req.path)) {
+    return aiChatJsonParser(req, res, next);
+  }
+  return defaultJsonParser(req, res, next);
+});
 app.use(cookieParser());
 
 const db = loadDb();
@@ -114,7 +122,17 @@ const aiChatHistories = new Map<string, AiChatMessage[]>();
 function appendAiChatMessage(botId: string, msg: AiChatMessage) {
   const list = aiChatHistories.get(botId) || [];
   list.push(msg);
-  if (list.length > 60) list.splice(0, list.length - 60);
+  if (list.length > 40) list.splice(0, list.length - 40);
+  // Keep full image dataUrls only on the 8 most recent messages with attachments to bound RAM.
+  let seenWithImages = 0;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i].attachments?.length) {
+      seenWithImages += 1;
+      if (seenWithImages > 8) {
+        list[i] = { ...list[i], attachments: undefined };
+      }
+    }
+  }
   aiChatHistories.set(botId, list);
   return list;
 }
@@ -1693,18 +1711,60 @@ app.post('/api/bots/:botId/ai-chat', requireTrustedOrigin, requireAuth, requireB
     res.status(403).json({ error: 'لا تملك صلاحية التواصل مع الذكاء الاصطناعي لهذا البوت.' });
     return;
   }
-  const userMessage = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 2000) : '';
-  if (!userMessage) {
-    res.status(400).json({ error: 'الرسالة فارغة.' });
+  const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 2000) : '';
+  const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+  if (rawImages.length > 4) {
+    res.status(400).json({ error: 'يمكنك إرفاق 4 صور كحد أقصى في الرسالة الواحدة.' });
     return;
   }
 
-  const history = aiChatHistories.get(bot.id) || [];
+  const parsedAttachments: AiChatAttachment[] = [];
+  const geminiImages: Array<{
+    mimeType: AiChatAttachment['mimeType'];
+    data: string;
+  }> = [];
+  const dataUrlRegex = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+)$/;
+  for (const item of rawImages) {
+    const dataUrl = typeof item?.dataUrl === 'string' ? item.dataUrl.trim() : '';
+    const match = dataUrl.match(dataUrlRegex);
+    if (!match) {
+      res.status(400).json({ error: 'إحدى الصور بصيغة غير مدعومة (المسموح: PNG, JPG, WEBP, GIF).' });
+      return;
+    }
+    const mimeType = match[1] as AiChatAttachment['mimeType'];
+    const base64Data = match[2];
+    const byteLen = Buffer.byteLength(base64Data, 'base64');
+    if (byteLen === 0 || byteLen > 4 * 1024 * 1024) {
+      res.status(400).json({ error: 'حجم إحدى الصور يتجاوز الحد المسموح (4MB بعد الضغط).' });
+      return;
+    }
+    const rawName = typeof item?.name === 'string' ? item.name.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80) : '';
+    parsedAttachments.push({
+      id: crypto.randomUUID(),
+      mimeType,
+      dataUrl,
+      name: rawName || undefined,
+    });
+    geminiImages.push({ mimeType, data: base64Data });
+  }
+
+  const userMessage =
+    rawMessage ||
+    (parsedAttachments.length > 0
+      ? 'افحص الصورة المرفقة وحدد سبب المشكلة بدقة واقترح الحل المناسب.'
+      : '');
+  if (!userMessage) {
+    res.status(400).json({ error: 'الرسالة فارغة. اكتب سؤالك أو أرفق صورة.' });
+    return;
+  }
+
+  const historySnapshot = [...(aiChatHistories.get(bot.id) || [])];
   const userMsg: AiChatMessage = {
     id: crypto.randomUUID(),
     role: 'user',
     content: userMessage,
     timestampMs: Date.now(),
+    attachments: parsedAttachments.length > 0 ? parsedAttachments : undefined,
   };
   appendAiChatMessage(bot.id, userMsg);
 
@@ -1732,8 +1792,9 @@ app.post('/api/bots/:botId/ai-chat', requireTrustedOrigin, requireAuth, requireB
       files,
       logs: db.botLogs[bot.id] || [],
       detectedTokens,
-      history,
+      history: historySnapshot,
       userMessage,
+      images: geminiImages.length > 0 ? geminiImages : undefined,
     });
 
     const assistantMsg: AiChatMessage = {
@@ -1760,6 +1821,14 @@ app.post('/api/bots/:botId/ai-chat', requireTrustedOrigin, requireAuth, requireB
       logs: perms.canViewConsole ? db.botLogs[bot.id] || [] : [],
     });
   } catch (err) {
+    // Roll back the failed user turn so retries don't duplicate messages or images
+    const current = aiChatHistories.get(bot.id);
+    if (current) {
+      aiChatHistories.set(
+        bot.id,
+        current.filter((m) => m.id !== userMsg.id),
+      );
+    }
     console.error('AI chat error:', err);
     res.status(502).json({
       error: err instanceof Error ? err.message : 'تعذر الاتصال بمهندس الذكاء الاصطناعي حالياً.',
