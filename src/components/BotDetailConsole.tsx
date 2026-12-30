@@ -248,6 +248,31 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
     }
   }, [logs.length, activeTab]);
 
+  // Poll live stdout/stderr logs and real uptime while the bot process is active
+  useEffect(() => {
+    if (bot.status !== 'online' && bot.status !== 'starting') return;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      try {
+        const ws = await fetchBotWorkspace(bot.id);
+        if (cancelled) return;
+        setLogs(ws.logs);
+        if (
+          ws.bot.status !== bot.status ||
+          ws.bot.uptimeSeconds !== bot.uptimeSeconds
+        ) {
+          onBotUpdated?.(ws.bot);
+        }
+      } catch {
+        // ignore transient polling failures
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [bot.id, bot.status, bot.uptimeSeconds, onBotUpdated]);
+
   const selectedFile = files.find((f) => f.id === selectedFileId) || null;
   const inviteUrl = buildDiscordInviteUrl(sClientId);
 
@@ -297,7 +322,7 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
     try {
       if (action === 'start') {
         const msg = hasToken
-          ? `[STARTED] ${bot.startCommand} — متصل ببوابة ديسكورد (Ping: 32ms)`
+          ? `[STARTING] جاري تشغيل ${bot.startCommand} فعلياً على السيرفر...`
           : `[WAITING] ${bot.startCommand} — لم يتم العثور على توكن في .env أو داخل ملفات البوت.`;
         const res = await updateBotPowerApi(bot.id, 'online', msg, 'start');
         setLogs(res.logs);
@@ -1654,7 +1679,7 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
                     return (
                       <div key={entry.id} className="flex items-start gap-2.5 break-all">
                         <span className="text-slate-600 shrink-0 tabular-nums">{timeStr}</span>
-                        <span className={`uppercase w-14 shrink-0 ${color}`}>[{entry.level}]</span>
+                        <span className={`uppercase min-w-[68px] whitespace-nowrap shrink-0 ${color}`}>[{entry.level}]</span>
                         <span className="text-slate-200">{entry.message}</span>
                       </div>
                     );

@@ -35,6 +35,13 @@ import {
   resolvePrimaryBotToken,
 } from './server/tokenScanner.ts';
 import {
+  deleteBotWorkDir,
+  getBotProcessInfo,
+  startBotProcess,
+  stopAllBotProcesses,
+  stopBotProcess,
+} from './server/botProcessManager.ts';
+import {
   canRemoveStaff,
   formatDiscordAvatarUrl,
   formatDiscordBannerUrl,
@@ -458,6 +465,80 @@ function detectStartupWarning(bot: DiscordBotDoc): string | null {
   return null;
 }
 
+async function launchRealBot(bot: DiscordBotDoc): Promise<{ started: boolean; error?: string }> {
+  const envs = db.botEnvVars[bot.id] || [];
+  const files = db.botFiles[bot.id] || [];
+  const resolved = resolvePrimaryBotToken(envs, files);
+  const fileTokens = getSafeDetectedTokens(files).filter((t) => t.hasValue && !t.isPlaceholder);
+
+  if (resolved.source === 'file' && fileTokens.length > 0) {
+    const labels = fileTokens
+      .map((t) => (t.label ? `${t.label}` : t.jsonPath || t.keyName))
+      .slice(0, 8)
+      .join('، ');
+    const filesList = Array.from(new Set(fileTokens.map((t) => t.filePath))).join('، ');
+    appendLogInternal(
+      bot.id,
+      'system',
+      `[AUTO-TOKEN] تم اكتشاف ${fileTokens.length} توكن تلقائياً داخل الملفات (${filesList}: ${labels}) — لا حاجة لإضافتها في .env.`,
+    );
+  }
+
+  let logSaveTimer: NodeJS.Timeout | null = null;
+  const scheduleLogSave = () => {
+    if (logSaveTimer) return;
+    logSaveTimer = setTimeout(() => {
+      logSaveTimer = null;
+      saveDb();
+    }, 1000);
+  };
+
+  try {
+    await startBotProcess({
+      bot,
+      files,
+      envVars: envs,
+      resolvedPrimaryToken: resolved.token || undefined,
+      onLog: (level, message) => {
+        if (!db.bots[bot.id]) return;
+        appendLogInternal(bot.id, level, message);
+        scheduleLogSave();
+      },
+      onExit: (code, signal, wasManualStop) => {
+        const target = db.bots[bot.id];
+        if (!target) return;
+        if (wasManualStop) {
+          target.status = 'offline';
+          target.pingMs = 0;
+          target.uptimeSeconds = 0;
+          appendLogInternal(target.id, 'system', '[STOPPED] تم إيقاف عملية البوت بنجاح.');
+        } else if (code === 0) {
+          target.status = 'offline';
+          target.pingMs = 0;
+          target.uptimeSeconds = 0;
+          appendLogInternal(target.id, 'warn', `[EXITED] توقف البوت طبيعياً (code: 0${signal ? `, signal: ${signal}` : ''}).`);
+        } else {
+          target.status = 'error';
+          target.pingMs = 0;
+          target.uptimeSeconds = 0;
+          appendLogInternal(
+            target.id,
+            'error',
+            `[CRASH] توقف البوت بسبب خطأ (exit code: ${code ?? 'unknown'}${signal ? `, signal: ${signal}` : ''}). اضغط "تشخيص بالذكاء الاصطناعي" لتحليل السبب واقتراح حل.`,
+          );
+        }
+        target.updatedAt = Date.now();
+        saveDb();
+      },
+    });
+    return { started: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'فشل تشغيل البوت على السيرفر.';
+    appendLogInternal(bot.id, 'error', `[RUNNER ERROR] ${msg}`);
+    return { started: false, error: msg };
+  }
+}
+
 // =========================================================================
 // 1. DISCORD OAUTH 2.0 ROUTES
 // =========================================================================
@@ -815,23 +896,37 @@ app.post('/api/bots', requireTrustedOrigin, requireAuth, requireActiveSubOrAdmin
   res.status(201).json({ bot });
 });
 
-app.post('/api/bots/bulk-power', requireTrustedOrigin, requireAuth, requireActiveSubOrAdmin, (req: AuthedRequest, res) => {
+app.post('/api/bots/bulk-power', requireTrustedOrigin, requireAuth, requireActiveSubOrAdmin, async (req: AuthedRequest, res) => {
   const ctx = req.authCtx!;
   const nextStatus = req.body?.status === 'online' ? 'online' : 'offline';
   const now = Date.now();
   let updated = 0;
   for (const bot of Object.values(db.bots)) {
     if (bot.ownerId !== ctx.discordId) continue;
-    bot.status = nextStatus;
-    bot.pingMs = nextStatus === 'online' ? 32 : 0;
-    bot.uptimeSeconds = nextStatus === 'online' ? Math.max(1, bot.uptimeSeconds || 12) : 0;
-    bot.lastStartedAtMs = nextStatus === 'online' ? now : bot.lastStartedAtMs;
+    if (nextStatus === 'online') {
+      const warn = detectStartupWarning(bot);
+      if (warn) {
+        bot.status = 'error';
+        bot.pingMs = 0;
+        bot.uptimeSeconds = 0;
+        appendLogInternal(bot.id, 'error', `[STARTUP ERROR] ${warn}`);
+      } else {
+        bot.status = 'online';
+        bot.lastStartedAtMs = now;
+        const result = await launchRealBot(bot);
+        if (!result.started) {
+          bot.status = 'error';
+          bot.uptimeSeconds = 0;
+        }
+      }
+    } else {
+      await stopBotProcess(bot.id);
+      bot.status = 'offline';
+      bot.pingMs = 0;
+      bot.uptimeSeconds = 0;
+      appendLogInternal(bot.id, 'system', `[BULK STOP] تم إيقاف ${bot.name}.`);
+    }
     bot.updatedAt = now;
-    appendLogInternal(
-      bot.id,
-      'system',
-      nextStatus === 'online' ? `[BULK START] تم تشغيل ${bot.name}.` : `[BULK STOP] تم إيقاف ${bot.name}.`,
-    );
     updated += 1;
   }
   saveDb();
@@ -860,9 +955,12 @@ app.get('/api/bots/:botId', requireAuth, requireBotWorkspaceAccess, (req: Authed
       }));
   const botFiles = db.botFiles[bot.id] || [];
   const detectedTokens = getSafeDetectedTokens(botFiles);
+  const procInfo = getBotProcessInfo(bot.id);
+  const liveUptime = procInfo.running ? procInfo.uptimeSeconds : 0;
   res.json({
     bot: {
       ...bot,
+      uptimeSeconds: liveUptime,
       isShared: bot.ownerId !== ctx.discordId,
       myPermissions: perms,
     },
@@ -909,7 +1007,7 @@ app.patch('/api/bots/:botId', requireTrustedOrigin, requireAuth, requireBotWorks
   res.json({ bot: { ...bot, isShared: bot.ownerId !== ctx.discordId, myPermissions: perms } });
 });
 
-app.delete('/api/bots/:botId', requireTrustedOrigin, requireAuth, requireActiveSubOrAdmin, (req: AuthedRequest, res) => {
+app.delete('/api/bots/:botId', requireTrustedOrigin, requireAuth, requireActiveSubOrAdmin, async (req: AuthedRequest, res) => {
   const ctx = req.authCtx!;
   const bot = db.bots[req.params.botId];
   if (!bot) {
@@ -920,6 +1018,7 @@ app.delete('/api/bots/:botId', requireTrustedOrigin, requireAuth, requireActiveS
     res.status(403).json({ error: 'فقط مالك البوت أو الإدارة يمكنهم حذف اللوحة.' });
     return;
   }
+  await deleteBotWorkDir(bot.id);
   delete db.bots[bot.id];
   delete db.botFiles[bot.id];
   delete db.botEnvVars[bot.id];
@@ -981,7 +1080,7 @@ app.post('/api/bots/:botId/transfer', requireTrustedOrigin, requireAuth, require
   });
 });
 
-app.post('/api/bots/:botId/power', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+app.post('/api/bots/:botId/power', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, async (req: AuthedRequest, res) => {
   const ctx = req.authCtx!;
   const bot = db.bots[req.params.botId];
   if (!bot) {
@@ -1020,44 +1119,45 @@ app.post('/api/bots/:botId/power', requireTrustedOrigin, requireAuth, requireBot
 
   const logMessage = typeof req.body?.logMessage === 'string' ? req.body.logMessage.slice(0, 500) : '';
   const now = Date.now();
-  const startupWarning = status === 'online' ? detectStartupWarning(bot) : null;
-  if (startupWarning && status === 'online') {
+  let startupWarning: string | null = status === 'online' ? detectStartupWarning(bot) : null;
+
+  if (status === 'offline' || action === 'stop') {
+    const hadProc = await stopBotProcess(bot.id);
+    bot.status = 'offline';
+    bot.pingMs = 0;
+    bot.uptimeSeconds = 0;
+    if (!hadProc && logMessage) {
+      appendLogInternal(bot.id, 'system', logMessage);
+    }
+  } else if (startupWarning) {
+    await stopBotProcess(bot.id);
     bot.status = 'error';
     bot.pingMs = 0;
     bot.uptimeSeconds = 0;
     appendLogInternal(bot.id, 'error', `[STARTUP ERROR] ${startupWarning}`);
   } else {
-    bot.status = status;
-    bot.pingMs = status === 'online' ? 32 : 0;
-    bot.uptimeSeconds = status === 'online' ? Math.max(1, bot.uptimeSeconds || 12) : 0;
-    bot.lastStartedAtMs = status === 'online' ? now : bot.lastStartedAtMs;
-    if (status === 'online') {
-      const envs = db.botEnvVars[bot.id] || [];
-      const files = db.botFiles[bot.id] || [];
-      const resolved = resolvePrimaryBotToken(envs, files);
-      const fileTokens = getSafeDetectedTokens(files).filter((t) => t.hasValue && !t.isPlaceholder);
-      if (resolved.source === 'file' && fileTokens.length > 0) {
-        const labels = fileTokens
-          .map((t) => (t.label ? `${t.label}` : t.jsonPath || t.keyName))
-          .slice(0, 8)
-          .join('، ');
-        const filesList = Array.from(new Set(fileTokens.map((t) => t.filePath))).join('، ');
-        appendLogInternal(
-          bot.id,
-          'system',
-          `[AUTO-TOKEN] تم اكتشاف ${fileTokens.length} توكن تلقائياً داخل الملفات (${filesList}: ${labels}) — لا حاجة لإضافتها في .env.`,
-        );
-      } else if (logMessage) {
-        appendLogInternal(bot.id, 'system', logMessage);
-      }
-    } else if (logMessage) {
-      appendLogInternal(bot.id, 'system', logMessage);
+    bot.status = 'online';
+    bot.pingMs = 0;
+    bot.uptimeSeconds = 0;
+    bot.lastStartedAtMs = now;
+    if (logMessage) appendLogInternal(bot.id, 'system', logMessage);
+    const launchRes = await launchRealBot(bot);
+    if (!launchRes.started) {
+      bot.status = 'error';
+      startupWarning = launchRes.error || 'تعذر تشغيل عملية البوت على السيرفر.';
     }
   }
+
   bot.updatedAt = now;
   saveDb();
+  const procInfo = getBotProcessInfo(bot.id);
   res.json({
-    bot: { ...bot, isShared: bot.ownerId !== ctx.discordId, myPermissions: perms },
+    bot: {
+      ...bot,
+      uptimeSeconds: procInfo.running ? procInfo.uptimeSeconds : 0,
+      isShared: bot.ownerId !== ctx.discordId,
+      myPermissions: perms,
+    },
     logs: perms.canViewConsole ? db.botLogs[bot.id] || [] : [],
     startupWarning,
   });
@@ -2091,5 +2191,14 @@ async function startServer() {
     console.log(`Q1 Host full-stack server listening on http://0.0.0.0:${port}`);
   });
 }
+
+const handleShutdown = () => {
+  void stopAllBotProcesses().finally(() => {
+    saveDb();
+    process.exit(0);
+  });
+};
+process.on('SIGINT', handleShutdown);
+process.on('SIGTERM', handleShutdown);
 
 startServer();
