@@ -40,6 +40,83 @@ function getGeminiClient(): GoogleGenAI {
   return cachedClient;
 }
 
+const FREE_TIER_MODELS = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+const modelCooldownUntil = new Map<string, number>();
+
+function isRateLimitError(err: unknown): boolean {
+  const anyErr = err as { status?: number; code?: number; message?: string } | null;
+  if (!anyErr) return false;
+  if (anyErr.status === 429 || anyErr.code === 429) return true;
+  const msg = String(anyErr.message || '');
+  return /\b429\b|RESOURCE_EXHAUSTED|rate\s*limit|quota/i.test(msg);
+}
+
+function parseRetryDelayMs(err: unknown): number {
+  const msg = String((err as { message?: string } | null)?.message || '');
+  const retryMatch = msg.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
+  if (retryMatch) {
+    const h = Number(retryMatch[1] || 0);
+    const m = Number(retryMatch[2] || 0);
+    const s = Number(retryMatch[3] || 0);
+    const total = (h * 3600 + m * 60 + s) * 1000;
+    if (total > 0) return Math.min(total, 6 * 3600 * 1000);
+  }
+  // Short default cooldown (15 minutes) for generic 429s so we try fallback immediately.
+  return 15 * 60 * 1000;
+}
+
+async function callGeminiJsonWithFallback(params: {
+  ai: GoogleGenAI;
+  input: string;
+  systemInstruction: string;
+  schema: Record<string, unknown>;
+}) {
+  const now = Date.now();
+  const ordered = [
+    ...FREE_TIER_MODELS.filter((m) => (modelCooldownUntil.get(m) || 0) <= now),
+    ...FREE_TIER_MODELS.filter((m) => (modelCooldownUntil.get(m) || 0) > now),
+  ];
+
+  let lastErr: unknown = null;
+  let allRateLimited = true;
+  for (const model of ordered) {
+    if ((modelCooldownUntil.get(model) || 0) > now && ordered.some((m) => (modelCooldownUntil.get(m) || 0) <= now)) {
+      continue;
+    }
+    try {
+      const interaction = await params.ai.interactions.create({
+        model,
+        input: params.input,
+        system_instruction: params.systemInstruction,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: params.schema,
+        },
+      });
+      return interaction;
+    } catch (err) {
+      lastErr = err;
+      if (isRateLimitError(err)) {
+        modelCooldownUntil.set(model, Date.now() + parseRetryDelayMs(err));
+        continue;
+      }
+      allRateLimited = false;
+      throw err;
+    }
+  }
+
+  if (allRateLimited && isRateLimitError(lastErr)) {
+    const rawMsg = String((lastErr as { message?: string } | null)?.message || '');
+    const waitHint = rawMsg.match(/retry in\s+[^\s.]+/i)?.[0] || '';
+    throw new Error(
+      `انتهت الحصة المجانية اليومية لكل نماذج الذكاء الاصطناعي المتاحة حالياً (${waitHint ? `حاول بعد ${waitHint.replace(/^retry in\s+/i, '')}` : 'حاول لاحقاً'})، أو قم بترقية الخطة من https://aistudio.google.com/rate-limit`,
+    );
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('تعذر الاتصال بالذكاء الاصطناعي.');
+}
+
 const DIAGNOSIS_SCHEMA = {
   type: 'object',
   properties: {
@@ -381,16 +458,11 @@ export async function diagnoseBotIssue(input: DiagnoseInput): Promise<AiDiagnosi
     'In clear, direct Arabic: give the exact root cause, mention every detected token location safely (file/label/jsonPath), recommend the single safest action for user approval, and respond ONLY in valid JSON matching the schema.',
   ].join(' ');
 
-  const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
+  const interaction = await callGeminiJsonWithFallback({
+    ai,
     input: prompt,
-    system_instruction: systemInstruction,
-    store: false,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: DIAGNOSIS_SCHEMA as unknown as Record<string, unknown>,
-    },
+    systemInstruction,
+    schema: DIAGNOSIS_SCHEMA as unknown as Record<string, unknown>,
   });
 
   const rawText = interaction.output_text?.trim();
@@ -752,20 +824,16 @@ export async function chatWithBotEngineer(input: ChatEngineerInput): Promise<{
     '- start_bot / restart_bot / stop_bot: control the bot process directly',
     'ALWAYS explain clearly in replyAr AND in action.whatWillHappenAr what you found and EXACTLY what will happen when the user clicks Approve.',
     'If the bot needs a library installed or a command run right now, propose the single best next action directly so the user can approve with one click!',
+    'If `node node_modules/ffmpeg-static/install.js` prints `ffmpeg is installed already.` yet the bot still says `ffmpeg is not installed`, inspect the actual binary size/version (`node -e "const p=require(\'ffmpeg-static\');const fs=require(\'fs\');console.log(p,fs.existsSync(p)?fs.statSync(p).size:\'missing\')"`), check the bot code/library expecting ffmpeg (e.g. DisTube/ytdl/fluent-ffmpeg), or restart the bot after install.',
     'Remember: tokens shown as <REDACTED_TOKEN:...> ARE real working tokens — do NOT tell the user their token is missing or broken just because it is redacted.',
     'Respond ONLY in valid JSON matching the schema.',
   ].join(' ');
 
-  const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
+  const interaction = await callGeminiJsonWithFallback({
+    ai,
     input: prompt,
-    system_instruction: systemInstruction,
-    store: false,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: CHAT_SCHEMA as unknown as Record<string, unknown>,
-    },
+    systemInstruction,
+    schema: CHAT_SCHEMA as unknown as Record<string, unknown>,
   });
 
   const rawText = interaction.output_text?.trim();
