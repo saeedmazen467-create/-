@@ -41,6 +41,7 @@ import type {
   BotFileDoc,
   BotLogDoc,
   BotRuntime,
+  DetectedTokenLocation,
   DiscordBotDoc,
   FileLanguage,
   LogLevel,
@@ -80,6 +81,7 @@ import {
   fetchBotWorkspace,
   saveBotEnvApi,
   saveBotFileApi,
+  scanBotTokensApi,
   transferBotOwnershipApi,
   updateBotPowerApi,
   updateBotSettingsApi,
@@ -185,6 +187,8 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiDiagnosis, setAiDiagnosis] = useState<AiDiagnosisResponse | null>(null);
   const [aiAppliedMsg, setAiAppliedMsg] = useState<string | null>(null);
+  const [detectedTokens, setDetectedTokens] = useState<DetectedTokenLocation[]>([]);
+  const [scanLoading, setScanLoading] = useState(false);
 
   const isPython = bot.runtime === 'python312';
 
@@ -222,6 +226,7 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
         setCollaborators(ws.collaborators || []);
         setPerms(ws.myPermissions || FULL_PERMS);
         setIsBotOwnerOrAdmin(Boolean(ws.isBotOwnerOrAdmin));
+        setDetectedTokens(ws.detectedTokens || []);
       } catch (err) {
         if (active) {
           setEditorNotice({
@@ -279,7 +284,12 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
       : parsePackageJsonDeps(manifestFile.content);
   }, [manifestFile, isPython]);
 
-  const hasToken = Boolean(envVars.find((v) => v.key === 'DISCORD_TOKEN')?.value.trim());
+  const hasEnvToken = Boolean(envVars.find((v) => v.key === 'DISCORD_TOKEN')?.value.trim());
+  const validFileTokens = useMemo(
+    () => detectedTokens.filter((t) => t.hasValue && !t.isPlaceholder),
+    [detectedTokens],
+  );
+  const hasToken = hasEnvToken || validFileTokens.length > 0;
 
   const handlePower = async (action: 'start' | 'restart' | 'stop') => {
     setBusyAction(true);
@@ -288,7 +298,7 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
       if (action === 'start') {
         const msg = hasToken
           ? `[STARTED] ${bot.startCommand} — متصل ببوابة ديسكورد (Ping: 32ms)`
-          : `[WAITING] ${bot.startCommand} — أضف DISCORD_TOKEN في ملف .env لبدء الاتصال بديسكورد.`;
+          : `[WAITING] ${bot.startCommand} — لم يتم العثور على توكن في .env أو داخل ملفات البوت.`;
         const res = await updateBotPowerApi(bot.id, 'online', msg, 'start');
         setLogs(res.logs);
         onBotUpdated?.(res.bot);
@@ -327,10 +337,48 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
     try {
       const res = await diagnoseBotAiApi(bot.id, note || startupWarning || '');
       setAiDiagnosis(res.diagnosis);
+      if (res.diagnosis.detectedTokens) {
+        setDetectedTokens(res.diagnosis.detectedTokens);
+      }
     } catch (err) {
       setAiError(err instanceof Error ? err.message : 'تعذر تحليل المشكلة بالذكاء الاصطناعي.');
     } finally {
       setAiLoading(false);
+    }
+  };
+
+  const handleScanTokens = async (syncPrimaryToEnv = false) => {
+    setScanLoading(true);
+    setAiError(null);
+    setAiAppliedMsg(null);
+    try {
+      const res = await scanBotTokensApi(bot.id, syncPrimaryToEnv);
+      setDetectedTokens(res.detectedTokens);
+      if (res.syncedToEnv) {
+        const ws = await fetchBotWorkspace(bot.id);
+        setEnvVars(ws.envVars);
+        setLogs(ws.logs);
+        setAiAppliedMsg(
+          `تم ربط التوكن الأساسي تلقائياً من ${res.primaryFilePath || 'الملفات'}${res.primaryLabel ? ` (${res.primaryLabel})` : ''} في .env.`,
+        );
+      } else if (res.validFileTokenCount > 0) {
+        const summaryNames = res.detectedTokens
+          .filter((t) => t.hasValue && !t.isPlaceholder)
+          .map((t) => t.label || t.jsonPath || t.keyName)
+          .slice(0, 6)
+          .join('، ');
+        const firstFile = res.primaryFilePath || 'الملفات';
+        setAiAppliedMsg(
+          `تم اكتشاف ${res.validFileTokenCount} توكن داخل الملفات (${firstFile}: ${summaryNames}) — جاهز للتشغيل بدون الحاجة لإضافتها في .env.`,
+        );
+        setStartupWarning(null);
+      } else {
+        setAiAppliedMsg('لم يتم العثور على توكن صالح داخل الملفات حالياً.');
+      }
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'تعذر فحص الملفات لاكتشاف التوكنات.');
+    } finally {
+      setScanLoading(false);
     }
   };
 
@@ -410,6 +458,12 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
     setFiles(res.files);
     setDirty(false);
     setEditorNotice({ type: 'ok', text: `تم حفظ ${selectedFile.path}` });
+    void scanBotTokensApi(bot.id, false)
+      .then((scan) => {
+        setDetectedTokens(scan.detectedTokens);
+        if (scan.hasToken) setStartupWarning(null);
+      })
+      .catch(() => {});
     if (andRun) {
       const power = await updateBotPowerApi(
         bot.id,
@@ -418,6 +472,7 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
       );
       setLogs(power.logs);
       onBotUpdated?.(power.bot);
+      setStartupWarning(power.startupWarning || null);
       setActiveTab('console');
     }
   };
@@ -1113,7 +1168,7 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
                       <span>.env</span>
                     </span>
                     <span className={`text-[10px] font-sans ${hasToken ? 'text-emerald-400' : 'text-amber-400'}`}>
-                      {hasToken ? 'مضاف' : 'فارغ'}
+                      {hasEnvToken ? 'مضاف' : validFileTokens.length > 0 ? `ملفات (${validFileTokens.length})` : 'فارغ'}
                     </span>
                   </button>
 
@@ -1190,8 +1245,67 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
                     <div>
                       <h2 className="text-base font-bold text-white mb-1">إعداد توكن بوت ديسكورد (.env)</h2>
                       <p className="text-xs text-slate-400 leading-relaxed">
-                        الصق قيمة <span className="font-mono text-slate-200">DISCORD_TOKEN</span> من Discord Developer Portal هنا. يتم عزل التوكن داخل حسابك وحجبه عن الآخرين.
+                        الصق قيمة <span className="font-mono text-slate-200">DISCORD_TOKEN</span> هنا — أو اتركه فارغاً إذا كان التوكن موجوداً داخل ملفات مشروعك (مثل <span className="font-mono text-slate-200">config.json</span>) وسيتعرف عليه النظام تلقائياً.
                       </p>
+                    </div>
+
+                    <div className="max-w-2xl rounded-xl border border-[#1E2534] bg-[#0B101A] p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs text-slate-200 font-medium flex items-center gap-2">
+                          <Sparkles className="w-4 h-4 text-blue-400" />
+                          <span>
+                            {validFileTokens.length > 0
+                              ? `تم اكتشاف ${validFileTokens.length} توكن داخل الملفات تلقائياً`
+                              : 'الكشف التلقائي عن التوكنات في الملفات'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={scanLoading}
+                            onClick={() => void handleScanTokens(false)}
+                            className="px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-200 text-xs cursor-pointer"
+                          >
+                            {scanLoading ? 'جاري الفحص...' : 'فحص الملفات'}
+                          </button>
+                          {validFileTokens.length > 0 && !hasEnvToken && perms.canManageEnv && (
+                            <button
+                              type="button"
+                              disabled={scanLoading}
+                              onClick={() => void handleScanTokens(true)}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 text-xs cursor-pointer"
+                            >
+                              ربط الأساسي بـ .env
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {detectedTokens.length > 0 && (
+                        <div className="space-y-1.5 max-h-40 overflow-y-auto pt-1">
+                          {detectedTokens.map((tok, i) => (
+                            <div
+                              key={`${tok.filePath}-${tok.lineNumber}-${i}`}
+                              className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-[#070A0F] border border-[#1E2534] text-[11px]"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${tok.hasValue && !tok.isPlaceholder ? 'bg-emerald-400' : tok.sourceType === 'code_env_ref' ? 'bg-blue-400' : 'bg-amber-400'}`} />
+                                <span className="font-mono text-slate-200 truncate" dir="ltr">
+                                  {tok.filePath}:{tok.lineNumber}
+                                </span>
+                                {tok.label && <span className="text-blue-300 font-medium">{tok.label}</span>}
+                                {tok.jsonPath && (
+                                  <span className="font-mono text-slate-500" dir="ltr">
+                                    ({tok.jsonPath})
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-mono text-slate-400" dir="ltr">
+                                {tok.previewMasked}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
                     <div className="max-w-xl space-y-3">
@@ -1323,7 +1437,16 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
                     </button>
                   ))}
                 </div>
-                <div className="flex items-center gap-3 text-xs text-slate-500">
+                <div className="flex items-center gap-2 text-xs text-slate-500">
+                  <button
+                    type="button"
+                    disabled={scanLoading}
+                    onClick={() => void handleScanTokens(false)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/35 text-emerald-300 font-medium cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>{scanLoading ? 'يفحص...' : validFileTokens.length > 0 ? `توكنات الملفات (${validFileTokens.length})` : 'فحص التوكنات'}</span>
+                  </button>
                   <button
                     type="button"
                     disabled={aiLoading}
@@ -1405,6 +1528,51 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
                           </ol>
                         )}
                       </div>
+
+                      {aiDiagnosis.detectedTokens && aiDiagnosis.detectedTokens.length > 0 && (
+                        <div className="bg-[#070A0F] border border-emerald-500/25 rounded-lg p-3 space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-emerald-300 font-medium flex items-center gap-1.5">
+                              <KeyRound className="w-3.5 h-3.5" />
+                              <span>أماكن التوكن المكتشفة في الملفات ({aiDiagnosis.detectedTokens.length})</span>
+                            </span>
+                            {perms.canManageEnv && !hasEnvToken && validFileTokens.length > 0 && (
+                              <button
+                                type="button"
+                                disabled={scanLoading}
+                                onClick={() => void handleScanTokens(true)}
+                                className="px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 text-[11px] cursor-pointer"
+                              >
+                                ربط الأساسي بـ .env
+                              </button>
+                            )}
+                          </div>
+                          <div className="space-y-1 max-h-40 overflow-y-auto">
+                            {aiDiagnosis.detectedTokens.map((tok, idx) => (
+                              <div
+                                key={`${tok.filePath}-${tok.lineNumber}-${idx}`}
+                                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#0C1220] border border-[#1E2534] text-[11px]"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${tok.hasValue && !tok.isPlaceholder ? 'bg-emerald-400' : tok.sourceType === 'code_env_ref' ? 'bg-blue-400' : 'bg-amber-400'}`} />
+                                  <span className="font-mono text-slate-200 truncate" dir="ltr">
+                                    {tok.filePath}:{tok.lineNumber}
+                                  </span>
+                                  {tok.label && <span className="text-blue-300 font-medium">{tok.label}</span>}
+                                  {tok.jsonPath && (
+                                    <span className="font-mono text-slate-500" dir="ltr">
+                                      {tok.jsonPath}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="font-mono text-slate-400" dir="ltr">
+                                  {tok.previewMasked}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {aiDiagnosis.suggestedFix.hasCodeFix && (
                         <div className="space-y-2">

@@ -142,6 +142,19 @@ export interface BotCollaboratorDoc {
   avatarUrl?: string;
 }
 
+export interface DetectedTokenLocation {
+  filePath: string;
+  lineNumber: number;
+  sourceType: 'env_file' | 'json_key' | 'code_literal' | 'code_env_ref';
+  keyName: string;
+  jsonPath?: string;
+  label?: string;
+  hasValue: boolean;
+  isPlaceholder: boolean;
+  previewMasked: string;
+  envVarRef?: string;
+}
+
 export interface AiDiagnosisResponse {
   summary: string;
   rootCause: string;
@@ -153,6 +166,7 @@ export interface AiDiagnosisResponse {
     fixedContent: string;
     suggestedStartCommand?: string;
   };
+  detectedTokens?: DetectedTokenLocation[];
   analyzedAtMs: number;
 }
 

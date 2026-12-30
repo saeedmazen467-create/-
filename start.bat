@@ -54,9 +54,14 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist "node_modules" (
+if not exist "node_modules\.bin\vite.cmd" (
   echo [2/4] Installing dependencies...
-  call npm install
+  call npm install --legacy-peer-deps
+  if errorlevel 1 (
+    echo ERROR: npm install failed. Check the error above.
+    pause
+    exit /b 1
+  )
 ) else (
   echo [2/4] Dependencies ready.
 )
@@ -64,11 +69,16 @@ if not exist "node_modules" (
 if not exist "dist\index.html" (
   echo [3/4] Building site...
   call npm run build
+  if errorlevel 1 (
+    echo ERROR: npm run build failed. Check the error above.
+    pause
+    exit /b 1
+  )
 ) else (
   echo [3/4] Build ready.
 )
 
 echo [4/4] Starting Q1 Host on http://localhost:3000 ...
 start "" "http://localhost:3000"
-call npx tsx server.ts
+call "node_modules\.bin\tsx.cmd" server.ts
 pause

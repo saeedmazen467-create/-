@@ -1,5 +1,17 @@
 import { GoogleGenAI } from '@google/genai';
-import type { AiDiagnosisResponse, BotFileDoc, BotLogDoc, BotRuntime } from '../src/types/hosting.ts';
+import type {
+  AiDiagnosisResponse,
+  BotFileDoc,
+  BotLogDoc,
+  BotRuntime,
+  DetectedTokenLocation,
+} from '../src/types/hosting.ts';
+import {
+  formatTokenLocationsForPrompt,
+  getSafeDetectedTokens,
+  redactTextSecrets,
+  shouldSkipScanFile,
+} from './tokenScanner.ts';
 
 let cachedClient: GoogleGenAI | null = null;
 
@@ -22,23 +34,23 @@ const DIAGNOSIS_SCHEMA = {
   properties: {
     summary: {
       type: 'string',
-      description: 'Short clear Arabic summary of the startup/runtime problem.',
+      description: 'Short clear Arabic summary of the startup/runtime problem and where tokens were detected.',
     },
     rootCause: {
       type: 'string',
-      description: 'Clear Arabic explanation of the exact root cause.',
+      description: 'Clear Arabic explanation of the exact root cause (or confirm tokens/config are valid).',
     },
     steps: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Ordered actionable Arabic steps to fix the issue.',
+      description: 'Ordered actionable Arabic steps to fix or run the bot.',
     },
     suggestedFix: {
       type: 'object',
       properties: {
         hasCodeFix: {
           type: 'boolean',
-          description: 'True only if replacing a file content directly fixes the issue.',
+          description: 'True only if replacing a file content directly fixes a real bug (never replace redacted tokens with placeholders!).',
         },
         targetFilePath: {
           type: 'string',
@@ -68,38 +80,57 @@ export interface DiagnoseInput {
   runtime: BotRuntime;
   startCommand: string;
   hasToken: boolean;
+  tokenSourceLabel?: string;
   envKeys: string[];
   files: BotFileDoc[];
   logs: BotLogDoc[];
+  detectedTokens?: DetectedTokenLocation[];
   userNote?: string;
+}
+
+function filePriority(filePath: string): number {
+  const lower = filePath.toLowerCase();
+  const base = lower.split('/').pop() || lower;
+  if (/(^|\/)(config|settings|bots|tokens)\.json$/.test(lower)) return 0;
+  if (base === '.env' || base.endsWith('.env')) return 1;
+  if (/^(index|bot|main|app|start)\.(js|mjs|cjs|ts|py)$/.test(base)) return 2;
+  if (base === 'package.json' || base === 'requirements.txt') return 3;
+  if (lower.endsWith('.json')) return 4;
+  return 5;
 }
 
 export async function diagnoseBotIssue(input: DiagnoseInput): Promise<AiDiagnosisResponse> {
   const ai = getGeminiClient();
 
+  const detectedTokens = input.detectedTokens ?? getSafeDetectedTokens(input.files);
+
   const recentLogs = input.logs
     .slice(-45)
-    .map((l) => `[${l.level.toUpperCase()}] ${l.message}`)
+    .map((l) => `[${l.level.toUpperCase()}] ${redactTextSecrets(l.message)}`)
     .join('\n');
 
   const safeFiles = input.files
-    .filter((f) => f.path !== '.env' && !f.path.toLowerCase().endsWith('.env'))
-    .slice(0, 8)
-    .map((f) => `--- FILE: ${f.path} (${f.language}) ---\n${f.content.slice(0, 6000)}`)
+    .filter((f) => !shouldSkipScanFile(f.path))
+    .sort((a, b) => filePriority(a.path) - filePriority(b.path))
+    .slice(0, 12)
+    .map((f) => `--- FILE: ${f.path} (${f.language}) ---\n${redactTextSecrets(f.content.slice(0, 6000))}`)
     .join('\n\n');
 
   const prompt = [
     `Bot Name: ${input.botName}`,
     `Runtime: ${input.runtime}`,
     `Start Command: ${input.startCommand}`,
-    `DISCORD_TOKEN configured in .env: ${input.hasToken ? 'YES' : 'NO (MISSING)'}`,
-    `Environment Variable Keys (values hidden): ${input.envKeys.join(', ') || 'none'}`,
+    `Token available (from panel .env OR detected in files): ${input.hasToken ? `YES (${input.tokenSourceLabel || 'detected'})` : 'NO (MISSING)'}`,
+    `Panel Environment Variable Keys (values hidden): ${input.envKeys.join(', ') || 'none'}`,
     input.userNote ? `User reported note: ${input.userNote}` : '',
+    '',
+    'Automatically Detected Token Locations (values redacted for security):',
+    formatTokenLocationsForPrompt(detectedTokens),
     '',
     'Recent Console Logs:',
     recentLogs || '(No logs)',
     '',
-    'Project Files:',
+    'Project Files (node_modules and lockfiles skipped, secrets redacted):',
     safeFiles || '(No files)',
   ]
     .filter(Boolean)
@@ -107,10 +138,11 @@ export async function diagnoseBotIssue(input: DiagnoseInput): Promise<AiDiagnosi
 
   const systemInstruction = [
     'You are an expert Discord bot hosting engineer for Q1 Host.',
-    'Analyze the Discord bot runtime, logs, start command, environment variable availability (never ask for or invent real secrets/tokens), and source files.',
-    'Respond ONLY in valid JSON matching the schema. All explanations, summaries, and steps MUST be written in clear Arabic.',
-    'If a code file has a bug (syntax error, wrong import, missing check, invalid JSON, bad event name, etc.), set suggestedFix.hasCodeFix to true, set targetFilePath to the EXACT path from Project Files, and return the COMPLETE corrected file in fixedContent so the user can review and approve it.',
-    'If the only problem is a missing DISCORD_TOKEN or external portal setting (like MessageContent Intent), set hasCodeFix to false unless the code itself also lacks safe handling or a clear bug.',
+    'IMPORTANT: Users do NOT have to put tokens inside the website .env panel! Projects often store one or MULTIPLE tokens directly inside files such as config.json (e.g. "bots": [{ "name": "Music 1", "token": "..." }]), settings.json, a project .env file, or source code.',
+    'Secret values are replaced with <REDACTED_TOKEN:...> which means a REAL token IS present there — do NOT treat <REDACTED_TOKEN:...> as an invalid or missing token, and NEVER ask the user to move working tokens into .env.',
+    'NEVER output a code fix that modifies a file containing <REDACTED_TOKEN:...>, because applying it would overwrite the user real token with redacted text!',
+    'In clear Arabic: explicitly list which files/keys/bot names hold tokens (e.g., config.json -> bots[0].token for Music 1), verify whether the code properly loads them, and identify any actual startup bug, missing entry file, bad JSON syntax, or placeholder token.',
+    'Respond ONLY in valid JSON matching the schema.',
   ].join(' ');
 
   const interaction = await ai.interactions.create({
@@ -137,20 +169,30 @@ export async function diagnoseBotIssue(input: DiagnoseInput): Promise<AiDiagnosi
     throw new Error('تعذر قراءة رد الذكاء الاصطناعي بصيغة JSON.');
   }
 
+  // Extra safety: never allow suggestedFix to overwrite a file with <REDACTED_TOKEN:...>
+  const rawFixed = typeof parsed.suggestedFix?.fixedContent === 'string' ? parsed.suggestedFix.fixedContent : '';
+  const hasUnsafeRedaction = rawFixed.includes('<REDACTED_TOKEN:');
+
   return {
     summary: typeof parsed.summary === 'string' ? parsed.summary : 'تعذر تحديد ملخص واضح.',
     rootCause: typeof parsed.rootCause === 'string' ? parsed.rootCause : 'راجع السجلات أعلاه للتفاصيل.',
     steps: Array.isArray(parsed.steps) ? parsed.steps.map((s: unknown) => String(s)).slice(0, 8) : [],
     suggestedFix: {
-      hasCodeFix: Boolean(parsed.suggestedFix?.hasCodeFix && parsed.suggestedFix?.targetFilePath && parsed.suggestedFix?.fixedContent),
+      hasCodeFix: Boolean(
+        !hasUnsafeRedaction &&
+          parsed.suggestedFix?.hasCodeFix &&
+          parsed.suggestedFix?.targetFilePath &&
+          rawFixed,
+      ),
       targetFilePath: typeof parsed.suggestedFix?.targetFilePath === 'string' ? parsed.suggestedFix.targetFilePath : '',
       explanation: typeof parsed.suggestedFix?.explanation === 'string' ? parsed.suggestedFix.explanation : '',
-      fixedContent: typeof parsed.suggestedFix?.fixedContent === 'string' ? parsed.suggestedFix.fixedContent : '',
+      fixedContent: hasUnsafeRedaction ? '' : rawFixed,
       suggestedStartCommand:
         typeof parsed.suggestedFix?.suggestedStartCommand === 'string'
           ? parsed.suggestedFix.suggestedStartCommand
           : undefined,
     },
+    detectedTokens,
     analyzedAtMs: Date.now(),
   };
 }

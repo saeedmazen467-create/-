@@ -123,7 +123,7 @@ fi
 
 # 4) Install dependencies & build frontend
 echo "[4/6] تثبيت الحزم وبناء الموقع..."
-npm install
+npm install --legacy-peer-deps
 npm run build
 
 # 5) Start or restart Q1 Host via PM2 (24/7)

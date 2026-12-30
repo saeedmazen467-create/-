@@ -31,6 +31,10 @@ import type {
 } from './src/types/hosting.ts';
 import { diagnoseBotIssue } from './server/geminiHelper.ts';
 import {
+  getSafeDetectedTokens,
+  resolvePrimaryBotToken,
+} from './server/tokenScanner.ts';
+import {
   canRemoveStaff,
   formatDiscordAvatarUrl,
   formatDiscordBannerUrl,
@@ -226,7 +230,7 @@ function buildBotWithOwner(bot: DiscordBotDoc): AdminBotWithOwner {
   const ownerBanned = isBannedUser(bot.ownerId, db.bans);
   const files = db.botFiles[bot.id] || [];
   const envs = db.botEnvVars[bot.id] || [];
-  const hasToken = Boolean(envs.find((e) => e.key === 'DISCORD_TOKEN')?.value.trim());
+  const hasToken = Boolean(resolvePrimaryBotToken(envs, files).token);
   return {
     ...bot,
     owner,
@@ -422,10 +426,10 @@ function requireBotWorkspaceAccess(req: AuthedRequest, res: Response, next: Next
 
 function detectStartupWarning(bot: DiscordBotDoc): string | null {
   const envs = db.botEnvVars[bot.id] || [];
-  const hasToken = Boolean(envs.find((e) => e.key === 'DISCORD_TOKEN')?.value.trim());
   const files = db.botFiles[bot.id] || [];
-  if (!hasToken) {
-    return 'متغير DISCORD_TOKEN غير مضاف في ملف .env، لذلك لن يتمكن البوت من الاتصال بديسكورد.';
+  const resolved = resolvePrimaryBotToken(envs, files);
+  if (!resolved.token) {
+    return 'لم يتم العثور على توكن ديسكورد صالح في ملف .env أو داخل ملفات البوت (مثل config.json).';
   }
   const pkgFile = files.find((f) => f.path === 'package.json');
   if (pkgFile) {
@@ -854,18 +858,21 @@ app.get('/api/bots/:botId', requireAuth, requireBotWorkspaceAccess, (req: Authed
         ...e,
         value: e.isSecret ? '' : e.value,
       }));
+  const botFiles = db.botFiles[bot.id] || [];
+  const detectedTokens = getSafeDetectedTokens(botFiles);
   res.json({
     bot: {
       ...bot,
       isShared: bot.ownerId !== ctx.discordId,
       myPermissions: perms,
     },
-    files: db.botFiles[bot.id] || [],
+    files: botFiles,
     envVars: safeEnvs,
     logs: perms.canViewConsole ? db.botLogs[bot.id] || [] : [],
     collaborators: ownerOrAdmin ? enrichCollaborators(bot) : [],
     myPermissions: perms,
     isBotOwnerOrAdmin: ownerOrAdmin,
+    detectedTokens,
   });
 });
 
@@ -1024,7 +1031,28 @@ app.post('/api/bots/:botId/power', requireTrustedOrigin, requireAuth, requireBot
     bot.pingMs = status === 'online' ? 32 : 0;
     bot.uptimeSeconds = status === 'online' ? Math.max(1, bot.uptimeSeconds || 12) : 0;
     bot.lastStartedAtMs = status === 'online' ? now : bot.lastStartedAtMs;
-    if (logMessage) appendLogInternal(bot.id, 'system', logMessage);
+    if (status === 'online') {
+      const envs = db.botEnvVars[bot.id] || [];
+      const files = db.botFiles[bot.id] || [];
+      const resolved = resolvePrimaryBotToken(envs, files);
+      const fileTokens = getSafeDetectedTokens(files).filter((t) => t.hasValue && !t.isPlaceholder);
+      if (resolved.source === 'file' && fileTokens.length > 0) {
+        const labels = fileTokens
+          .map((t) => (t.label ? `${t.label}` : t.jsonPath || t.keyName))
+          .slice(0, 8)
+          .join('، ');
+        const filesList = Array.from(new Set(fileTokens.map((t) => t.filePath))).join('، ');
+        appendLogInternal(
+          bot.id,
+          'system',
+          `[AUTO-TOKEN] تم اكتشاف ${fileTokens.length} توكن تلقائياً داخل الملفات (${filesList}: ${labels}) — لا حاجة لإضافتها في .env.`,
+        );
+      } else if (logMessage) {
+        appendLogInternal(bot.id, 'system', logMessage);
+      }
+    } else if (logMessage) {
+      appendLogInternal(bot.id, 'system', logMessage);
+    }
   }
   bot.updatedAt = now;
   saveDb();
@@ -1286,6 +1314,59 @@ app.delete('/api/bots/:botId/collaborators/:discordId', requireTrustedOrigin, re
   res.json({ collaborators: enrichCollaborators(bot) });
 });
 
+// Smart Token Scanner across project files (supports nested JSON arrays like config.json bots[].token, .env files, and code)
+app.post('/api/bots/:botId/scan-tokens', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms || (!perms.canManageEnv && !perms.canViewConsole && !perms.canEditFiles)) {
+    res.status(403).json({ error: 'لا تملك صلاحية فحص ملفات هذا البوت.' });
+    return;
+  }
+
+  const files = db.botFiles[bot.id] || [];
+  const envs = db.botEnvVars[bot.id] || [];
+  const detectedTokens = getSafeDetectedTokens(files);
+  const validFileTokens = detectedTokens.filter((t) => t.hasValue && !t.isPlaceholder);
+  const resolved = resolvePrimaryBotToken(envs, files);
+
+  let syncedToEnv = false;
+  if (req.body?.syncPrimaryToEnv === true && perms.canManageEnv && resolved.source === 'file' && resolved.token) {
+    const list = db.botEnvVars[bot.id] || [];
+    const idx = list.findIndex((e) => e.key === 'DISCORD_TOKEN');
+    const entry: BotEnvVarDoc = {
+      id: 'DISCORD_TOKEN',
+      key: 'DISCORD_TOKEN',
+      value: resolved.token,
+      isSecret: true,
+      updatedAt: Date.now(),
+    };
+    if (idx >= 0) list[idx] = entry;
+    else list.unshift(entry);
+    db.botEnvVars[bot.id] = list;
+    botGuildsCache.delete(bot.id);
+    const sourceDesc = `${resolved.filePath || 'file'}${resolved.label ? ` (${resolved.label})` : resolved.jsonPath ? ` (${resolved.jsonPath})` : ''}`;
+    appendLogInternal(bot.id, 'system', `[AUTO-TOKEN] تم ربط التوكن الأساسي تلقائياً من ${sourceDesc} بمتغير DISCORD_TOKEN.`);
+    saveDb();
+    syncedToEnv = true;
+  }
+
+  res.json({
+    detectedTokens,
+    validFileTokenCount: validFileTokens.length,
+    hasToken: Boolean(resolved.token),
+    primarySource: resolved.source,
+    primaryFilePath: resolved.filePath || null,
+    primaryLabel: resolved.label || null,
+    primaryJsonPath: resolved.jsonPath || null,
+    syncedToEnv,
+  });
+});
+
 // AI Startup/Runtime Error Diagnosis (Gemini Interactions API, server-side only)
 app.post('/api/bots/:botId/ai-diagnose', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, async (req: AuthedRequest, res) => {
   const ctx = req.authCtx!;
@@ -1301,16 +1382,27 @@ app.post('/api/bots/:botId/ai-diagnose', requireTrustedOrigin, requireAuth, requ
   }
   try {
     const envs = db.botEnvVars[bot.id] || [];
-    const hasToken = Boolean(envs.find((e) => e.key === 'DISCORD_TOKEN')?.value.trim());
+    const files = db.botFiles[bot.id] || [];
+    const detectedTokens = getSafeDetectedTokens(files);
+    const resolved = resolvePrimaryBotToken(envs, files);
+    const hasToken = Boolean(resolved.token);
+    const tokenSourceLabel =
+      resolved.source === 'env_panel'
+        ? `panel .env (${resolved.keyName || 'DISCORD_TOKEN'})`
+        : resolved.source === 'file'
+          ? `file ${resolved.filePath}${resolved.jsonPath ? ` -> ${resolved.jsonPath}` : ''}${resolved.label ? ` [${resolved.label}]` : ''}`
+          : undefined;
     const userNote = typeof req.body?.userNote === 'string' ? req.body.userNote.trim().slice(0, 500) : '';
     const diagnosis = await diagnoseBotIssue({
       botName: bot.name,
       runtime: bot.runtime,
       startCommand: bot.startCommand,
       hasToken,
+      tokenSourceLabel,
       envKeys: envs.map((e) => e.key),
-      files: db.botFiles[bot.id] || [],
+      files,
       logs: db.botLogs[bot.id] || [],
+      detectedTokens,
       userNote,
     });
     res.json({ diagnosis });
@@ -1601,12 +1693,14 @@ async function fetchDiscordBotGuilds(bot: DiscordBotDoc, force = false): Promise
   }
 
   const envs = db.botEnvVars[bot.id] || [];
-  const token = envs.find((e) => e.key === 'DISCORD_TOKEN')?.value.trim() || '';
+  const files = db.botFiles[bot.id] || [];
+  const resolved = resolvePrimaryBotToken(envs, files);
+  const token = resolved.token;
   if (!token) {
     const res: AdminBotGuildsInfo = {
       botId: bot.id,
       status: 'no_token',
-      message: 'لا يوجد DISCORD_TOKEN مضاف لهذا البوت',
+      message: 'لا يوجد توكن ديسكورد في .env أو داخل ملفات البوت',
       guildCount: 0,
       guilds: [],
       fetchedAtMs: now,

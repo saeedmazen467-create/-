@@ -13,6 +13,7 @@ import type {
   BotRuntime,
   BotStatus,
   BotTemplate,
+  DetectedTokenLocation,
   DiscordBotDoc,
   FileLanguage,
   LogLevel,
@@ -123,6 +124,7 @@ export function fetchBotWorkspace(botId: string): Promise<{
   collaborators: BotCollaboratorDoc[];
   myPermissions: BotCollaboratorPermissions;
   isBotOwnerOrAdmin: boolean;
+  detectedTokens?: DetectedTokenLocation[];
 }> {
   return apiRequest(`/api/bots/${encodeURIComponent(botId)}`);
 }
@@ -225,6 +227,25 @@ export function removeBotCollaboratorApi(
     `/api/bots/${encodeURIComponent(botId)}/collaborators/${encodeURIComponent(discordId)}`,
     { method: 'DELETE' },
   );
+}
+
+export function scanBotTokensApi(
+  botId: string,
+  syncPrimaryToEnv = false,
+): Promise<{
+  detectedTokens: DetectedTokenLocation[];
+  validFileTokenCount: number;
+  hasToken: boolean;
+  primarySource: 'env_panel' | 'file' | 'missing';
+  primaryFilePath: string | null;
+  primaryLabel: string | null;
+  primaryJsonPath: string | null;
+  syncedToEnv: boolean;
+}> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/scan-tokens`, {
+    method: 'POST',
+    body: JSON.stringify({ syncPrimaryToEnv }),
+  });
 }
 
 export function diagnoseBotAiApi(
