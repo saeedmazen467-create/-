@@ -67,6 +67,30 @@ function AppContent() {
   const [billingBanner, setBillingBanner] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
   const [statusModalOpen, setStatusModalOpen] = useState(false);
 
+  // Real-time SSE sync counters pushed from GET /api/events
+  const [liveBotsTick, setLiveBotsTick] = useState(0);
+  const [liveBillingTick, setLiveBillingTick] = useState(0);
+  const [liveAdminTick, setLiveAdminTick] = useState(0);
+  const [liveTicketsTick, setLiveTicketsTick] = useState(0);
+  const [autoOpenAdminTick, setAutoOpenAdminTick] = useState(0);
+
+  const refreshAuthSilent = useCallback(async (reason?: string) => {
+    try {
+      const me = await fetchAuthMe();
+      setAuthMe(me);
+      if (!me.authenticated) {
+        setShowApp(false);
+        return;
+      }
+      if (reason === 'staff_added') {
+        setShowApp(true);
+        setAutoOpenAdminTick((n) => n + 1);
+      }
+    } catch {
+      // Keep existing UI state during brief network blips
+    }
+  }, []);
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const refParam = params.get('ref')?.trim();
@@ -161,6 +185,73 @@ function AppContent() {
         });
     }
   }, [authMe?.authenticated, authMe?.user?.discordId, authMe?.isBanned, refreshAuth]);
+
+  // Real-time server push stream (SSE) — updates staff role, subscription status,
+  // bans, SAR plan prices, wallet balance, bots, admin tables, and tickets live.
+  useEffect(() => {
+    if (!authReady || typeof EventSource === 'undefined') return;
+    let source: EventSource | null = null;
+    try {
+      source = new EventSource('/api/events', { withCredentials: true });
+    } catch {
+      return;
+    }
+
+    const onPlansUpdated = (ev: Event) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as { plans?: PlanSpec[] };
+        if (Array.isArray(parsed.plans) && parsed.plans.length > 0) {
+          setPlans(parsed.plans);
+          return;
+        }
+      } catch {
+        // fallback to API fetch
+      }
+      void refreshPlans();
+    };
+
+    const onSessionUpdated = (ev: Event) => {
+      let reason = '';
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as { reason?: string };
+        reason = typeof parsed.reason === 'string' ? parsed.reason : '';
+      } catch {
+        // ignore parse error
+      }
+      void refreshAuthSilent(reason);
+    };
+
+    const onBotsUpdated = () => setLiveBotsTick((n) => n + 1);
+    const onBillingUpdated = () => setLiveBillingTick((n) => n + 1);
+    const onAdminUpdated = () => setLiveAdminTick((n) => n + 1);
+    const onTicketsUpdated = () => setLiveTicketsTick((n) => n + 1);
+
+    source.addEventListener('plans:updated', onPlansUpdated);
+    source.addEventListener('session:updated', onSessionUpdated);
+    source.addEventListener('bots:updated', onBotsUpdated);
+    source.addEventListener('billing:updated', onBillingUpdated);
+    source.addEventListener('admin:updated', onAdminUpdated);
+    source.addEventListener('tickets:updated', onTicketsUpdated);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshAuthSilent();
+        void refreshPlans();
+        setLiveBotsTick((n) => n + 1);
+        setLiveBillingTick((n) => n + 1);
+        setLiveAdminTick((n) => n + 1);
+        setLiveTicketsTick((n) => n + 1);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (source) {
+        source.close();
+      }
+    };
+  }, [authReady, authMe?.user?.discordId, refreshAuthSilent, refreshPlans]);
 
   // Listen for Discord OAuth popup completion with strict same-origin + popup source check
   useEffect(() => {
@@ -368,6 +459,11 @@ function AppContent() {
         subscription={subscription}
         isOwner={isOwner}
         isAdmin={isAdmin}
+        liveBotsTick={liveBotsTick}
+        liveBillingTick={liveBillingTick}
+        liveAdminTick={liveAdminTick}
+        liveTicketsTick={liveTicketsTick}
+        autoOpenAdminTick={autoOpenAdminTick}
         onRefreshAuth={() => refreshAuth(true)}
         onSignOut={handleSignOut}
         onBackHome={() => {

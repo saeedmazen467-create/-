@@ -84,6 +84,11 @@ interface DashboardShellProps {
   subscription: SubscriptionDoc | null;
   isOwner: boolean;
   isAdmin: boolean;
+  liveBotsTick?: number;
+  liveBillingTick?: number;
+  liveAdminTick?: number;
+  liveTicketsTick?: number;
+  autoOpenAdminTick?: number;
   onRefreshAuth: () => Promise<void>;
   onSignOut: () => void;
   onBackHome: () => void;
@@ -96,6 +101,11 @@ export function DashboardShell({
   subscription,
   isOwner,
   isAdmin,
+  liveBotsTick = 0,
+  liveBillingTick = 0,
+  liveAdminTick = 0,
+  liveTicketsTick = 0,
+  autoOpenAdminTick = 0,
   onRefreshAuth,
   onSignOut,
   onBackHome,
@@ -164,6 +174,31 @@ export function DashboardShell({
       void reloadBilling();
     }
   }, [view]);
+
+  // Silent real-time reloads pushed from server SSE
+  useEffect(() => {
+    if (liveBotsTick > 0) void reloadBots();
+  }, [liveBotsTick]);
+
+  useEffect(() => {
+    if (liveBillingTick > 0) void reloadBilling();
+  }, [liveBillingTick]);
+
+  // Immediately leave admin view if owner revokes staff role
+  useEffect(() => {
+    if (!isAdmin && view === 'admin') {
+      setView('panels');
+    }
+  }, [isAdmin, view]);
+
+  // Immediately reveal admin panel when promoted to staff while online
+  useEffect(() => {
+    if (autoOpenAdminTick > 0 && isAdmin) {
+      setSelectedBotId(null);
+      setView('admin');
+      setHubOkNotice('تمت ترقية حسابك إلى الإدارة — تم فتح لوحة الإدارة تلقائياً.');
+    }
+  }, [autoOpenAdminTick, isAdmin]);
 
   const handleBillingCheckout = async (
     key: string,
@@ -682,6 +717,8 @@ export function DashboardShell({
             <AdminPanel
               currentUser={user}
               isOwner={isOwner}
+              liveSyncTick={liveAdminTick}
+              liveTicketsTick={liveTicketsTick}
               onPlansChanged={onPlansChanged}
               onRefreshOwnBots={reloadBots}
             />
@@ -800,7 +837,7 @@ export function DashboardShell({
               </div>
             </div>
           ) : view === 'tickets' && !isCollabOnly ? (
-            <SupportTicketsView />
+            <SupportTicketsView liveSyncTick={liveTicketsTick} />
           ) : view === 'quotas' ? (
             <div className="space-y-6">
               <div>

@@ -11,7 +11,7 @@ import {
   replyTicketApi,
 } from '../services/apiClient';
 
-export function AdminExtrasPanel() {
+export function AdminExtrasPanel({ liveSyncTick = 0 }: { liveSyncTick?: number }) {
   const [revenue, setRevenue] = useState<AdminRevenueReport | null>(null);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLogDoc[]>([]);
   const [dbBackups, setDbBackups] = useState<DbBackupFileInfo[]>([]);
@@ -39,7 +39,7 @@ export function AdminExtrasPanel() {
 
   useEffect(() => {
     void loadAll();
-  }, []);
+  }, [liveSyncTick]);
 
   const maxDayRev = Math.max(1, ...(revenue?.dailySeries.map((d) => d.revenueSar) || [1]));
 

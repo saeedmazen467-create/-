@@ -69,6 +69,8 @@ type AdminTab = 'overview' | 'bots' | 'clients' | 'plans' | 'staff' | 'bans' | '
 interface AdminPanelProps {
   currentUser: DiscordUserProfile;
   isOwner: boolean;
+  liveSyncTick?: number;
+  liveTicketsTick?: number;
   onPlansChanged: (plans: PlanSpec[]) => void;
   onRefreshOwnBots: () => Promise<void>;
 }
@@ -91,6 +93,8 @@ function formatDateAr(ms: number | null | undefined): string {
 export function AdminPanel({
   currentUser,
   isOwner,
+  liveSyncTick = 0,
+  liveTicketsTick = 0,
   onPlansChanged,
   onRefreshOwnBots,
 }: AdminPanelProps) {
@@ -145,26 +149,30 @@ export function AdminPanel({
   const [lastBatchCodes, setLastBatchCodes] = useState<string[]>([]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const loadOverview = useCallback(async () => {
+  const loadOverview = useCallback(async (silent = false) => {
     try {
       const ov = await fetchAdminOverview();
       setData(ov);
-      const map = {} as Record<PlanId, PlanSpec>;
-      for (const p of ov.plans) {
-        map[p.id] = {
-          ...p,
-          priceMonthlySar: getPlanMonthlySar(p),
-          priceYearlySar: getPlanYearlySar(p),
-        };
+      if (!silent) {
+        const map = {} as Record<PlanId, PlanSpec>;
+        for (const p of ov.plans) {
+          map[p.id] = {
+            ...p,
+            priceMonthlySar: getPlanMonthlySar(p),
+            priceYearlySar: getPlanYearlySar(p),
+          };
+        }
+        setPlanDrafts(map);
       }
-      setPlanDrafts(map);
     } catch (err) {
-      setNotice({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'تعذر تحميل بيانات لوحة الإدارة.',
-      });
+      if (!silent) {
+        setNotice({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'تعذر تحميل بيانات لوحة الإدارة.',
+        });
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
@@ -192,10 +200,17 @@ export function AdminPanel({
   }, []);
 
   useEffect(() => {
-    void loadOverview();
+    void loadOverview(false);
     void loadGuilds(false);
     void loadInvoices();
   }, [loadOverview, loadGuilds, loadInvoices]);
+
+  useEffect(() => {
+    if (liveSyncTick > 0) {
+      void loadOverview(true);
+      void loadInvoices();
+    }
+  }, [liveSyncTick, loadOverview, loadInvoices]);
 
   const showOk = (text: string) => setNotice({ type: 'ok', text });
   const showErr = (err: unknown, fallback: string) =>
@@ -710,7 +725,7 @@ export function AdminPanel({
       )}
 
       {/* ================= TAB: REPORTS, TICKETS, AUDIT & DB BACKUPS ================= */}
-      {tab === 'reports' && <AdminExtrasPanel />}
+      {tab === 'reports' && <AdminExtrasPanel liveSyncTick={liveSyncTick + liveTicketsTick} />}
 
       {/* ================= TAB: ALL BOTS ACROSS ALL CLIENTS ================= */}
       {tab === 'bots' && data && (

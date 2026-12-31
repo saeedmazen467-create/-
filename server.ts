@@ -252,6 +252,7 @@ function adjustUserWallet(params: {
   if (db.walletTransactions.length > 1000) {
     db.walletTransactions = db.walletTransactions.slice(0, 1000);
   }
+  notifyBillingChanged(params.userId, `wallet_${params.type}`);
   return next;
 }
 
@@ -378,6 +379,108 @@ function getSafeBotWorkDir(botId: string): string {
 function saveDb() {
   db.sessions = exportSessions();
   persistDb(db);
+}
+
+// ================= REAL-TIME SSE EVENT HUB =================
+// Pushes instant live updates to open tabs (admin added/removed, subscription
+// activated/cancelled/expired, bans, plan prices, wallet credits, bots, tickets)
+// so users never have to refresh the page manually.
+type RealtimeEventName =
+  | 'session:updated'
+  | 'plans:updated'
+  | 'bots:updated'
+  | 'billing:updated'
+  | 'admin:updated'
+  | 'tickets:updated';
+
+type RealtimeTarget =
+  | 'all'
+  | 'admins'
+  | { discordId: string }
+  | { discordIds: string[] };
+
+interface RealtimeClient {
+  discordId: string | null;
+  res: express.Response;
+}
+
+const realtimeClients = new Set<RealtimeClient>();
+
+function writeSseEvent(res: express.Response, event: RealtimeEventName, data: Record<string, unknown>) {
+  try {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  } catch {
+    // Closed socket will be cleaned up on 'close'
+  }
+}
+
+function emitRealtimeEvent(
+  event: RealtimeEventName,
+  payload: Record<string, unknown> = {},
+  target: RealtimeTarget = 'all',
+) {
+  if (realtimeClients.size === 0) return;
+  const fullPayload = { ...payload, at: Date.now() };
+  const idSet =
+    typeof target === 'object' && 'discordIds' in target
+      ? new Set(target.discordIds.filter(Boolean))
+      : null;
+
+  for (const client of realtimeClients) {
+    let match = false;
+    if (target === 'all') {
+      match = true;
+    } else if (target === 'admins') {
+      match = Boolean(client.discordId && isStaffOrOwner(client.discordId, db.staff));
+    } else if ('discordId' in target) {
+      match = client.discordId === target.discordId;
+    } else if (idSet) {
+      match = Boolean(client.discordId && idSet.has(client.discordId));
+    }
+    if (match) {
+      writeSseEvent(client.res, event, fullPayload);
+    }
+  }
+}
+
+function broadcastPlansUpdated() {
+  const ordered: PlanId[] = ['starter', 'pro', 'enterprise'];
+  emitRealtimeEvent('plans:updated', { plans: ordered.map((id) => db.plans[id] || PLAN_CATALOG[id]) }, 'all');
+  emitRealtimeEvent('admin:updated', { reason: 'plan_updated' }, 'admins');
+}
+
+function notifyAdminsChanged(reason: string) {
+  emitRealtimeEvent('admin:updated', { reason }, 'admins');
+}
+
+function notifyUserChanged(discordId: string | null | undefined, reason: string) {
+  if (!discordId) return;
+  emitRealtimeEvent('session:updated', { reason }, { discordId });
+  emitRealtimeEvent('admin:updated', { reason }, 'admins');
+}
+
+function notifyBillingChanged(discordId: string | null | undefined, reason: string) {
+  if (!discordId) return;
+  emitRealtimeEvent('billing:updated', { reason }, { discordId });
+  emitRealtimeEvent('admin:updated', { reason }, 'admins');
+}
+
+function notifyBotsChanged(ownerId: string, reason: string, extraUserIds: string[] = []) {
+  const ids = new Set<string>([ownerId, ...extraUserIds].filter(Boolean));
+  for (const bot of Object.values(db.bots)) {
+    if (bot.ownerId === ownerId) {
+      for (const c of bot.collaborators || []) {
+        if (c.discordId) ids.add(c.discordId);
+      }
+    }
+  }
+  emitRealtimeEvent('bots:updated', { reason }, { discordIds: Array.from(ids) });
+  emitRealtimeEvent('admin:updated', { reason }, 'admins');
+}
+
+function notifyTicketsChanged(userId: string, reason: string) {
+  emitRealtimeEvent('tickets:updated', { reason }, { discordId: userId });
+  emitRealtimeEvent('tickets:updated', { reason }, 'admins');
 }
 
 const useSecureCookie = () => isHttpsAppUrl() || process.env['NODE_ENV'] === 'production';
@@ -1077,6 +1180,43 @@ app.get('/api/auth/me', (req, res) => {
   res.json(buildAuthMePayload(session?.discordId || null));
 });
 
+// Real-time Server-Sent Events stream (auto-reconnects via EventSource)
+app.get('/api/events', (req, res) => {
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const session = getSession(sid);
+  const client: RealtimeClient = {
+    discordId: session?.discordId || null,
+    res,
+  };
+
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  res.write('retry: 3000\n');
+  res.write(': connected\n\n');
+  realtimeClients.add(client);
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      clearInterval(heartbeat);
+      realtimeClients.delete(client);
+    }
+  }, 25_000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    realtimeClients.delete(client);
+  });
+});
+
 app.post('/api/auth/logout', requireTrustedOrigin, (req, res) => {
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   deleteSession(sid);
@@ -1140,6 +1280,8 @@ app.post('/api/subscriptions/redeem', requireTrustedOrigin, requireAuth, require
   };
   saveDb();
   void assignDiscordCustomerRole(ctx.discordId);
+  notifyUserChanged(ctx.discordId, 'subscription_redeemed');
+  notifyBillingChanged(ctx.discordId, 'subscription_redeemed');
 
   res.json({ planId: entry.planId, durationDays: entry.durationDays, subscription: db.subscriptions[ctx.discordId] });
 });
@@ -1175,6 +1317,7 @@ app.post('/api/requests', requireTrustedOrigin, requireAuth, requireNotBanned, (
   };
   db.requests.push(doc);
   saveDb();
+  notifyAdminsChanged('request_created');
   res.status(201).json({ request: doc });
 });
 
@@ -1284,6 +1427,7 @@ app.post('/api/bots', requireTrustedOrigin, requireAuth, requireActiveSubOrAdmin
   appendLogInternal(id, 'system', `تم إنشاء لوحة البوت "${name}" بنجاح.`);
   appendLogInternal(id, 'info', 'أضف DISCORD_TOKEN في ملف .env ثم اضغط تشغيل.');
   saveDb();
+  notifyBotsChanged(ctx.discordId, 'bot_created');
 
   res.status(201).json({ bot });
 });
@@ -1322,6 +1466,7 @@ app.post('/api/bots/bulk-power', requireTrustedOrigin, requireAuth, requireActiv
     updated += 1;
   }
   saveDb();
+  notifyBotsChanged(ctx.discordId, 'bulk_power');
   res.json({ updated });
 });
 
@@ -1434,6 +1579,7 @@ app.delete('/api/bots/:botId', requireTrustedOrigin, requireAuth, requireActiveS
   delete db.botEnvVars[bot.id];
   delete db.botLogs[bot.id];
   saveDb();
+  notifyBotsChanged(bot.ownerId, 'bot_deleted', (bot.collaborators || []).map((c) => c.discordId));
   res.json({ ok: true });
 });
 
@@ -1472,6 +1618,9 @@ app.post('/api/bots/:botId/transfer', requireTrustedOrigin, requireAuth, require
     `[TRANSFER] تم نقل ملكية البوت من ${previousOwnerId} إلى ${targetDiscordId} بواسطة ${ctx.user.username}.`,
   );
   saveDb();
+  notifyBotsChanged(targetDiscordId, 'bot_transferred', [previousOwnerId]);
+  notifyUserChanged(targetDiscordId, 'bot_transferred');
+  notifyUserChanged(previousOwnerId, 'bot_transferred');
 
   const targetProfile = db.users[targetDiscordId];
   res.json({
@@ -1579,6 +1728,7 @@ app.post('/api/bots/:botId/power', requireTrustedOrigin, requireAuth, requireBot
 
   bot.updatedAt = now;
   saveDb();
+  notifyBotsChanged(bot.ownerId, 'bot_power', (bot.collaborators || []).map((c) => c.discordId));
   const procInfo = getBotProcessInfo(bot.id);
   res.json({
     bot: {
@@ -1809,6 +1959,8 @@ app.put('/api/bots/:botId/collaborators', requireTrustedOrigin, requireAuth, req
   bot.updatedAt = Date.now();
   appendLogInternal(bot.id, 'system', `[TEAM] تم إضافة/تحديث المطور ${discordId} على اللوحة.`);
   saveDb();
+  notifyUserChanged(discordId, 'collab_added');
+  notifyBotsChanged(bot.ownerId, 'collab_added', [discordId]);
   res.json({ collaborators: enrichCollaborators(bot) });
 });
 
@@ -1834,6 +1986,8 @@ app.patch('/api/bots/:botId/collaborators/:discordId', requireTrustedOrigin, req
   if (req.body?.permissions) entry.permissions = sanitizePermissions(req.body.permissions);
   bot.updatedAt = Date.now();
   saveDb();
+  notifyUserChanged(targetId, 'collab_updated');
+  notifyBotsChanged(bot.ownerId, 'collab_updated', [targetId]);
   res.json({ collaborators: enrichCollaborators(bot) });
 });
 
@@ -1853,6 +2007,8 @@ app.delete('/api/bots/:botId/collaborators/:discordId', requireTrustedOrigin, re
   bot.updatedAt = Date.now();
   appendLogInternal(bot.id, 'system', `[TEAM] تم إزالة المطور ${targetId} من اللوحة.`);
   saveDb();
+  notifyUserChanged(targetId, 'collab_removed');
+  notifyBotsChanged(bot.ownerId, 'collab_removed', [targetId]);
   res.json({ collaborators: enrichCollaborators(bot) });
 });
 
@@ -2612,6 +2768,7 @@ app.post('/api/admin/staff', requireTrustedOrigin, requireAuth, requireOwner, (r
   };
   db.staff.push(entry);
   saveDb();
+  notifyUserChanged(discordId, 'staff_added');
   res.status(201).json({ staff: entry });
 });
 
@@ -2624,6 +2781,7 @@ app.delete('/api/admin/staff/:discordId', requireTrustedOrigin, requireAuth, req
   }
   db.staff = db.staff.filter((s) => s.discordId !== targetId);
   saveDb();
+  notifyUserChanged(targetId, 'staff_removed');
   res.json({ ok: true });
 });
 
@@ -2676,6 +2834,8 @@ app.post('/api/admin/subscriptions', requireTrustedOrigin, requireAuth, requireA
   });
   saveDb();
   void assignDiscordCustomerRole(discordId);
+  notifyUserChanged(discordId, 'subscription_activated');
+  notifyBillingChanged(discordId, 'subscription_activated');
   res.json({ subscription: db.subscriptions[discordId] });
 });
 
@@ -2699,6 +2859,9 @@ app.post('/api/admin/subscriptions/:discordId/cancel', requireTrustedOrigin, req
   void stopAllBotsForUser(discordId, `[ADMIN] تم إيقاف البوت بسبب إلغاء الاشتراك من الإدارة (${req.authCtx!.user.username}).`);
   void removeDiscordCustomerRole(discordId);
   saveDb();
+  notifyUserChanged(discordId, 'subscription_cancelled');
+  notifyBillingChanged(discordId, 'subscription_cancelled');
+  notifyBotsChanged(discordId, 'subscription_cancelled');
   res.json({ subscription: existing });
 });
 
@@ -2754,6 +2917,8 @@ app.post('/api/admin/bans', requireTrustedOrigin, requireAuth, requireAdmin, (re
   });
   revokeUserSessions(discordId);
   saveDb();
+  notifyUserChanged(discordId, 'banned');
+  notifyBotsChanged(discordId, 'banned');
   res.status(201).json({
     ban: {
       discordId: ban.discordId,
@@ -2779,6 +2944,7 @@ app.delete('/api/admin/bans/:discordId', requireTrustedOrigin, requireAuth, requ
     summaryAr: `فك حظر المستخدم والجهاز (${discordId})`,
   });
   saveDb();
+  notifyUserChanged(discordId, 'unbanned');
   res.json({ ok: true });
 });
 
@@ -3002,6 +3168,7 @@ app.post('/api/admin/bots/:botId/power', requireTrustedOrigin, requireAuth, requ
   }
   bot.updatedAt = now;
   saveDb();
+  notifyBotsChanged(bot.ownerId, 'admin_bot_power', (bot.collaborators || []).map((c) => c.discordId));
   res.json({ bot: buildBotWithOwner(bot) });
 });
 
@@ -3011,11 +3178,13 @@ app.delete('/api/admin/bots/:botId', requireTrustedOrigin, requireAuth, requireA
     res.status(404).json({ error: 'البوت غير موجود.' });
     return;
   }
+  const collabIds = (bot.collaborators || []).map((c) => c.discordId);
   delete db.bots[bot.id];
   delete db.botFiles[bot.id];
   delete db.botEnvVars[bot.id];
   delete db.botLogs[bot.id];
   saveDb();
+  notifyBotsChanged(bot.ownerId, 'admin_bot_deleted', collabIds);
   res.json({ ok: true });
 });
 
@@ -3058,6 +3227,8 @@ app.post('/api/admin/requests/:requestId/review', requireTrustedOrigin, requireA
     };
   }
   saveDb();
+  notifyUserChanged(entry.userId, `request_${decision}`);
+  notifyBillingChanged(entry.userId, `request_${decision}`);
   res.json({ request: entry });
 });
 
@@ -3100,6 +3271,7 @@ app.post('/api/admin/codes', requireTrustedOrigin, requireAuth, requireAdmin, (r
     createdCodes.push(entry);
   }
   saveDb();
+  notifyAdminsChanged('codes_created');
   res.status(201).json({ code: createdCodes[0], codes: createdCodes });
 });
 
@@ -3107,6 +3279,7 @@ app.delete('/api/admin/codes/:code', requireTrustedOrigin, requireAuth, requireA
   const clean = normalizeActivationCode(req.params.code);
   delete db.codes[clean];
   saveDb();
+  notifyAdminsChanged('codes_deleted');
   res.json({ ok: true });
 });
 
@@ -3198,6 +3371,7 @@ app.put('/api/admin/plans/:planId', requireTrustedOrigin, requireAuth, requireAd
     supportLevelAr: supportLevelAr || current.supportLevelAr,
   };
   saveDb();
+  broadcastPlansUpdated();
   const ordered: PlanId[] = ['starter', 'pro', 'enterprise'];
   res.json({ plan: db.plans[planId], plans: ordered.map((id) => db.plans[id]) });
 });
@@ -3283,6 +3457,8 @@ async function fulfillPaidInvoice(invoice: BillingInvoiceDoc): Promise<Subscript
         referenceOrderNumber: invoice.orderNumber,
       });
       saveDb();
+      notifyBillingChanged(invoice.userId, 'wallet_topup_paid');
+      notifyUserChanged(invoice.userId, 'wallet_topup_paid');
     }
     return db.subscriptions[invoice.userId] || ({
       userId: invoice.userId,
@@ -3361,6 +3537,8 @@ async function fulfillPaidInvoice(invoice: BillingInvoiceDoc): Promise<Subscript
     }
   }
   saveDb();
+  notifyUserChanged(invoice.userId, 'invoice_paid');
+  notifyBillingChanged(invoice.userId, 'invoice_paid');
 
   // #7 Auto-assign Discord customer role
   void assignDiscordCustomerRole(invoice.userId);
@@ -3964,6 +4142,9 @@ async function runSubscriptionBillingSweep() {
           userId,
           `[EXPIRED] تم إيقاف البوت تلقائياً بسبب انتهاء مدة الاشتراك (${plan.nameAr}). يرجى السداد لإعادة التشغيل.`,
         );
+        notifyUserChanged(userId, 'subscription_expired');
+        notifyBillingChanged(userId, 'subscription_expired');
+        notifyBotsChanged(userId, 'subscription_expired');
         if (sub.expiredDmSentForExpiresAt !== expiresMs) {
           let renewalInv = Object.values(db.invoices || {}).find(
             (i) => i.userId === userId && i.planId === sub.planId && i.type === 'renew' && i.status === 'pending',
@@ -4474,6 +4655,8 @@ app.post('/api/collaborator-invites/accept', requireTrustedOrigin, requireAuth, 
   inv.usedAtMs = Date.now();
   appendLogInternal(bot.id, 'system', `[COLLAB] انضم المطور ${ctx.user.username} عبر رابط دعوة مؤقت.`);
   saveDb();
+  notifyUserChanged(ctx.discordId, 'collab_invite_accepted');
+  notifyBotsChanged(bot.ownerId, 'collab_invite_accepted', [ctx.discordId]);
   res.json({ ok: true, botId: bot.id, botName: bot.name });
 });
 
@@ -4553,6 +4736,7 @@ app.post('/api/tickets', requireTrustedOrigin, requireAuth, requireNotBanned, as
   if (!db.tickets) db.tickets = [];
   db.tickets.unshift(ticket);
   saveDb();
+  notifyTicketsChanged(ctx.discordId, 'ticket_created');
   void notifyTicketsDiscordWebhook({
     ticketNumber,
     userDisplayName: ticket.userDisplayName,
@@ -4586,6 +4770,7 @@ app.post('/api/tickets/:ticketId/messages', requireTrustedOrigin, requireAuth, (
   ticket.status = ctx.isAdmin ? 'answered' : 'open';
   ticket.updatedAtMs = Date.now();
   saveDb();
+  notifyTicketsChanged(ticket.userId, 'ticket_message');
   res.json({ ticket });
 });
 
@@ -4612,6 +4797,7 @@ app.patch('/api/admin/tickets/:ticketId', requireTrustedOrigin, requireAuth, req
       summaryAr: `تغيير حالة التذكرة ${ticket.ticketNumber} إلى ${ticket.status}`,
     });
     saveDb();
+    notifyTicketsChanged(ticket.userId, 'ticket_status');
   }
   res.json({ ticket });
 });

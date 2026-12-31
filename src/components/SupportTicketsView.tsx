@@ -3,7 +3,7 @@ import { LifeBuoy, Plus, Send } from 'lucide-react';
 import type { SupportTicketDoc } from '../types/hosting';
 import { createTicketApi, fetchMyTicketsApi, replyTicketApi } from '../services/apiClient';
 
-export function SupportTicketsView() {
+export function SupportTicketsView({ liveSyncTick = 0 }: { liveSyncTick?: number }) {
   const [tickets, setTickets] = useState<SupportTicketDoc[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [subject, setSubject] = useState('');
@@ -25,7 +25,7 @@ export function SupportTicketsView() {
 
   useEffect(() => {
     void load();
-  }, []);
+  }, [liveSyncTick]);
 
   const selected = tickets.find((t) => t.id === selectedId) || null;
 
