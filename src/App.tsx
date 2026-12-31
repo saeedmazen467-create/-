@@ -2,11 +2,19 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Ban, LogOut } from 'lucide-react';
 import type { AuthMeResponse, PlanId, PlanSpec } from './types/hosting';
 import { isSubscriptionActive, PLAN_LIST } from './utils/hostingLogic';
-import { fetchAuthMe, fetchDiscordAuthUrl, fetchPublicPlans, logoutDiscord } from './services/apiClient';
+import {
+  acceptCollabInviteApi,
+  captureReferralCodeApi,
+  fetchAuthMe,
+  fetchDiscordAuthUrl,
+  fetchPublicPlans,
+  logoutDiscord,
+} from './services/apiClient';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LandingPage } from './components/LandingPage';
 import { SubscriptionGate } from './components/SubscriptionGate';
 import { DashboardShell } from './components/DashboardShell';
+import { PublicStatusModal } from './components/PublicStatusModal';
 
 function AppContent() {
   const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
@@ -57,9 +65,27 @@ function AppContent() {
   }, []);
 
   const [billingBanner, setBillingBanner] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+  const [statusModalOpen, setStatusModalOpen] = useState(false);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const refParam = params.get('ref')?.trim();
+    if (refParam && /^[A-Z0-9-]{4,32}$/i.test(refParam)) {
+      try {
+        window.localStorage.setItem('q1_pending_ref', refParam.toUpperCase());
+      } catch {
+        // ignore storage errors
+      }
+    }
+    const inviteParam = params.get('invite')?.trim();
+    if (inviteParam && /^[A-Za-z0-9_-]{12,128}$/.test(inviteParam)) {
+      try {
+        window.localStorage.setItem('q1_pending_invite', inviteParam);
+      } catch {
+        // ignore storage errors
+      }
+    }
+
     const billingStatus = params.get('billing');
     const order = params.get('order') || '';
     if (billingStatus === 'paid') {
@@ -83,10 +109,58 @@ function AppContent() {
       });
       window.history.replaceState({}, '', window.location.pathname);
     } else {
-      void refreshAuth(false);
+      if (refParam || inviteParam) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+      void refreshAuth(Boolean(inviteParam));
     }
     void refreshPlans();
   }, [refreshAuth, refreshPlans]);
+
+  // Apply pending referral code or developer invite token once authenticated
+  useEffect(() => {
+    if (!authMe?.authenticated || !authMe.user || authMe.isBanned) return;
+    let pendingRef: string | null = null;
+    let pendingInvite: string | null = null;
+    try {
+      pendingRef = window.localStorage.getItem('q1_pending_ref');
+      pendingInvite = window.localStorage.getItem('q1_pending_invite');
+    } catch {
+      return;
+    }
+
+    if (pendingRef) {
+      try {
+        window.localStorage.removeItem('q1_pending_ref');
+      } catch {
+        // ignore
+      }
+      void captureReferralCodeApi(pendingRef).catch(() => {});
+    }
+
+    if (pendingInvite) {
+      try {
+        window.localStorage.removeItem('q1_pending_invite');
+      } catch {
+        // ignore
+      }
+      void acceptCollabInviteApi(pendingInvite)
+        .then(async (res) => {
+          setBillingBanner({
+            type: 'ok',
+            text: `تم قبول دعوة المطور بنجاح للبوت "${res.botName}". جاري فتح اللوحة...`,
+          });
+          setShowApp(true);
+          await refreshAuth(true);
+        })
+        .catch((err) => {
+          setBillingBanner({
+            type: 'err',
+            text: err instanceof Error ? err.message : 'رابط الدعوة غير صالح أو منتهي الصلاحية.',
+          });
+        });
+    }
+  }, [authMe?.authenticated, authMe?.user?.discordId, authMe?.isBanned, refreshAuth]);
 
   // Listen for Discord OAuth popup completion with strict same-origin + popup source check
   useEffect(() => {
@@ -217,7 +291,9 @@ function AppContent() {
             className={`fixed bottom-4 left-4 right-4 sm:right-auto sm:max-w-md z-50 px-4 py-3 rounded-xl border text-xs font-medium shadow-2xl flex items-center justify-between gap-3 ${
               billingBanner.type === 'ok'
                 ? 'bg-[#0F1B1A] border-emerald-500/40 text-emerald-300'
-                : 'bg-[#1F1A10] border-amber-500/40 text-amber-200'
+                : billingBanner.type === 'err'
+                  ? 'bg-[#261215] border-red-500/40 text-red-300'
+                  : 'bg-[#1F1A10] border-amber-500/40 text-amber-200'
             }`}
           >
             <span>{billingBanner.text}</span>
@@ -234,12 +310,14 @@ function AppContent() {
           user={user}
           plans={plans}
           authLoading={!authReady}
-        signingIn={signingIn}
-        authError={authError}
-        onSignIn={handleSignIn}
+          signingIn={signingIn}
+          authError={authError}
+          onSignIn={handleSignIn}
           onEnterApp={() => setShowApp(true)}
           onSelectPlanIntent={handleSelectPlanIntent}
+          onOpenStatus={() => setStatusModalOpen(true)}
         />
+        <PublicStatusModal open={statusModalOpen} onClose={() => setStatusModalOpen(false)} />
       </>
     );
   }

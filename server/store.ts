@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   ActivationCodeDoc,
+  AdminAuditLogDoc,
   BanRecordDoc,
   BillingInvoiceDoc,
+  BotBackupDoc,
   BotEnvVarDoc,
   BotFileDoc,
   BotLogDoc,
+  CollaboratorInviteDoc,
   DiscordBotDoc,
   DiscordUserProfile,
   PlanId,
@@ -14,9 +17,19 @@ import type {
   StaffAdminDoc,
   SubscriptionDoc,
   SubscriptionRequestDoc,
+  SupportTicketDoc,
+  WalletTransactionDoc,
 } from '../src/types/hosting.ts';
 import { PLAN_CATALOG } from '../src/utils/hostingLogic.ts';
 import type { SessionEntry } from './oauthHelpers.ts';
+
+export interface ReferralAccountDoc {
+  code: string;
+  referredBy?: string;
+  referredCount: number;
+  earnedSar: number;
+  rewardedOrders: string[];
+}
 
 export interface ServerDatabase {
   users: Record<string, DiscordUserProfile>;
@@ -33,6 +46,13 @@ export interface ServerDatabase {
   sessions?: Record<string, SessionEntry>;
   userDevices?: Record<string, { deviceHashes: string[]; ipHashes: string[] }>;
   invoices?: Record<string, BillingInvoiceDoc>;
+  wallets?: Record<string, number>;
+  walletTransactions?: WalletTransactionDoc[];
+  referrals?: Record<string, ReferralAccountDoc>;
+  botBackups?: Record<string, BotBackupDoc[]>;
+  collaboratorInvites?: Record<string, CollaboratorInviteDoc>;
+  tickets?: SupportTicketDoc[];
+  adminAuditLogs?: AdminAuditLogDoc[];
 }
 
 const DATA_DIR = path.resolve('data');
@@ -62,6 +82,13 @@ function createEmptyDb(): ServerDatabase {
     sessions: {},
     userDevices: {},
     invoices: {},
+    wallets: {},
+    walletTransactions: [],
+    referrals: {},
+    botBackups: {},
+    collaboratorInvites: {},
+    tickets: [],
+    adminAuditLogs: [],
   };
 }
 

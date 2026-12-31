@@ -100,6 +100,7 @@ import {
 import { isValidDiscordSnowflake } from '../utils/accessControl';
 import { CodeEditor } from './CodeEditor';
 import { BotTeamPanel } from './BotTeamPanel';
+import { BotBackupsAndSyncPanel, BotMetricsSparkline } from './BotAdvancedPanels';
 
 const FULL_PERMS: BotCollaboratorPermissions = {
   canViewConsole: true,
@@ -1236,37 +1237,69 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
           </div>
         )}
 
-        {/* Global Startup Warning Banner with one-click AI Fix */}
+        {/* Global Crash / Startup Warning Banner with one-click AI Fix */}
         {!pendingAction && (startupWarning || bot.status === 'error') && (
-          <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 min-w-0 flex-1">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-amber-200">
-                  تم اكتشاف مشكلة أثناء تشغيل البوت
-                </p>
-                <p className="text-xs text-amber-100/80 mt-0.5">
-                  {startupWarning || 'تحقق من سجل الكونسول أو اطلب تشخيص الذكاء الاصطناعي لاقتراح حل.'}
-                </p>
+          <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-amber-200">
+                    تم اكتشاف مشكلة أثناء تشغيل البوت
+                    {typeof bot.lastCrashExitCode === 'number' && (
+                      <span className="font-mono text-red-300 mr-2" dir="ltr">
+                        (exit {bot.lastCrashExitCode})
+                      </span>
+                    )}
+                  </p>
+                  <p className="text-xs text-amber-100/80 mt-0.5">
+                    {startupWarning || 'تحقق من سجل الكونسول أو اضغط حل المشكلة الآن بالذكاء الاصطناعي.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={chatSending}
+                  onClick={() => {
+                    const snippet = bot.lastCrashSnippet
+                      ? `\n\nتفاصيل آخر عطل (exit ${bot.lastCrashExitCode ?? '?'}):\n\`\`\`\n${bot.lastCrashSnippet.slice(0, 1800)}\n\`\`\``
+                      : '';
+                    void handleSendChatMessage(
+                      `توقف البوت فجأة بسبب خطأ. افحص الكود واللوق واقترح التعديل الصحيح لحل المشكلة فوراً.${snippet}`,
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>حل المشكلة الآن بالذكاء الاصطناعي</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('ai_chat')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] text-blue-300 text-xs font-medium cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>فتح شات الذكاء</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={aiLoading}
+                  onClick={() => void handleRunAiDiagnosis()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                >
+                  <span>{aiLoading ? 'جاري التحليل...' : 'تشخيص سريع'}</span>
+                </button>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setActiveTab('ai_chat')}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] text-blue-300 text-xs font-medium shrink-0 cursor-pointer"
-            >
-              <MessageSquare className="w-3.5 h-3.5" />
-              <span>فتح شات الذكاء</span>
-            </button>
-            <button
-              type="button"
-              disabled={aiLoading}
-              onClick={() => void handleRunAiDiagnosis()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium shrink-0 cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>{aiLoading ? 'جاري التحليل...' : 'تحليل المشكلة واقتراح حل'}</span>
-            </button>
+            {bot.lastCrashSnippet && (
+              <pre
+                dir="ltr"
+                className="text-[11px] font-mono text-red-200/90 bg-[#0A0D12] border border-red-500/25 rounded-lg p-3 overflow-x-auto max-h-32 whitespace-pre-wrap"
+              >
+                {bot.lastCrashSnippet}
+              </pre>
+            )}
           </div>
         )}
 
@@ -2144,6 +2177,8 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
               </div>
             </div>
 
+            <BotMetricsSparkline botId={bot.id} />
+
             <div className="bg-[#11151E] border border-[#1E2534] rounded-xl overflow-hidden flex flex-col">
               <div className="px-4 py-2.5 border-b border-[#1E2534] flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1">
@@ -2507,42 +2542,53 @@ export function BotDetailConsole({ bot, onBack, onDeleted, onTransferred, onBotU
 
         {/* ================= TAB: BACKUPS & ROLLBACK ================= */}
         {activeTab === 'backups' && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-4">
-              <div className="flex items-center gap-2">
-                <Download className="w-5 h-5 text-blue-400" />
-                <h2 className="text-base font-bold text-white">تصدير نسخة احتياطية كاملة (ZIP)</h2>
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-4">
+                <div className="flex items-center gap-2">
+                  <Download className="w-5 h-5 text-blue-400" />
+                  <h2 className="text-base font-bold text-white">تصدير نسخة احتياطية كاملة (ZIP)</h2>
+                </div>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  حمّل جميع ملفات اللوحة الحالية ({files.length} ملف) في أرشيف ZIP مضغوط على جهازك لحفظه أو نقله إلى أي خادم آخر.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleExportZip}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>تحميل أرشيف ZIP الآن</span>
+                </button>
               </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                حمّل جميع ملفات اللوحة الحالية ({files.length} ملف) في أرشيف ZIP مضغوط على جهازك لحفظه أو نقله إلى أي خادم آخر.
-              </p>
-              <button
-                type="button"
-                onClick={handleExportZip}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>تحميل أرشيف ZIP الآن</span>
-              </button>
+
+              <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-4">
+                <div className="flex items-center gap-2">
+                  <Archive className="w-5 h-5 text-purple-400" />
+                  <h2 className="text-base font-bold text-white">استعادة من ملف ZIP</h2>
+                </div>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  ارفع ملف ZIP يحتوي على ملفات البوت ليتم استخراجها وحفظها داخل محرر الملفات تلقائياً (مع تجاهل مجلد node_modules).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => zipInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] text-slate-100 text-xs font-medium cursor-pointer"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>اختيار أرشيف ZIP للاستيراد</span>
+                </button>
+              </div>
             </div>
 
-            <div className="bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-4">
-              <div className="flex items-center gap-2">
-                <Archive className="w-5 h-5 text-purple-400" />
-                <h2 className="text-base font-bold text-white">استعادة من ملف ZIP</h2>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                ارفع ملف ZIP يحتوي على ملفات البوت ليتم استخراجها وحفظها داخل محرر الملفات تلقائياً (مع تجاهل مجلد node_modules).
-              </p>
-              <button
-                type="button"
-                onClick={() => zipInputRef.current?.click()}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#171D2A] hover:bg-[#1F283A] border border-[#283246] text-slate-100 text-xs font-medium cursor-pointer"
-              >
-                <Upload className="w-4 h-4" />
-                <span>اختيار أرشيف ZIP للاستيراد</span>
-              </button>
-            </div>
+            <BotBackupsAndSyncPanel
+              bot={bot}
+              canEditFiles={perms.canEditFiles}
+              canEditSettings={perms.canEditSettings}
+              isOwnerOrAdmin={isBotOwnerOrAdmin}
+              onFilesChanged={(nextFiles) => setFiles(nextFiles)}
+              onBotUpdated={(updated) => onBotUpdated?.(updated)}
+            />
           </div>
         )}
 

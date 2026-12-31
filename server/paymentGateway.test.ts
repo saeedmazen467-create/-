@@ -4,7 +4,9 @@ import test from 'node:test';
 import {
   convertUsdToBillingAmount,
   createInvoiceAccessToken,
+  extractZeroPaylinkResult,
   isValidCheckoutRedirectUrl,
+  isZeroPaylinkStatusPaid,
   renderInvoiceHtml,
   verifyInvoiceAccessToken,
   verifySimpleSecretToken,
@@ -32,6 +34,37 @@ test('convertUsdToBillingAmount handles USD and SAR accurately', () => {
   const sar = convertUsdToBillingAmount(10, 'SAR');
   assert.equal(sar.displayAmount, 37.5);
   assert.equal(sar.amountCents, 3750);
+});
+
+test('extractZeroPaylinkResult parses top-level and nested Zero paylink responses', () => {
+  assert.deepEqual(
+    extractZeroPaylinkResult({
+      id: 'pl_8K2LqE9d',
+      url: 'https://zero.com.sa/paylink/8K2LqE9d',
+      status: 'active',
+    }),
+    { id: 'pl_8K2LqE9d', url: 'https://zero.com.sa/paylink/8K2LqE9d' },
+  );
+  assert.deepEqual(
+    extractZeroPaylinkResult({
+      data: {
+        paylink_id: 'pl_999',
+        payment_url: 'https://00pays.com/paylink/999',
+      },
+    }),
+    { id: 'pl_999', url: 'https://00pays.com/paylink/999' },
+  );
+  assert.equal(
+    extractZeroPaylinkResult({ id: 'pl_bad', url: 'javascript:alert(1)' }),
+    null,
+  );
+});
+
+test('isZeroPaylinkStatusPaid checks paid status and minimum expected SAR amount', () => {
+  assert.equal(isZeroPaylinkStatusPaid({ status: 'active', amount: 26.25 }, 26.25), false);
+  assert.equal(isZeroPaylinkStatusPaid({ status: 'paid', amount: 26.25 }, 26.25), true);
+  assert.equal(isZeroPaylinkStatusPaid({ data: { payment_status: 'completed', amount: 10 } }, 26.25), false);
+  assert.equal(isZeroPaylinkStatusPaid({ data: { paid: true, amount: 30 } }, 26.25), true);
 });
 
 test('verifyStripeWebhookSignature validates fresh HMAC signatures', () => {

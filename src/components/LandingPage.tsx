@@ -25,6 +25,7 @@ interface LandingPageProps {
   onSignIn: () => void;
   onEnterApp: () => void;
   onSelectPlanIntent: (planId: PlanId) => void;
+  onOpenStatus?: () => void;
 }
 
 const FAQS = [
@@ -55,6 +56,7 @@ export function LandingPage({
   onSignIn,
   onEnterApp,
   onSelectPlanIntent,
+  onOpenStatus,
 }: LandingPageProps) {
   const [billingCycle, setBillingCycle] = useState<'monthly' | 'yearly'>('monthly');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -618,6 +620,19 @@ export function LandingPage({
             <span className="text-sm font-semibold text-slate-200" dir="ltr">Q1 Host</span>
             <span aria-hidden="true">·</span>
             <span>منصة استضافة بوتات ديسكورد بالاشتراك</span>
+            {onOpenStatus && (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={onOpenStatus}
+                  className="inline-flex items-center gap-1.5 text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  <span>حالة الخوادم</span>
+                </button>
+              </>
+            )}
           </div>
           <span>© 2026 <span dir="ltr">Q1 Host</span>. جميع الحقوق محفوظة.</span>
         </div>

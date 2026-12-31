@@ -55,11 +55,73 @@ export function convertUsdToBillingAmount(usdAmount: number, currency: 'USD' | '
 
 export function getConfiguredPaymentProvider(): PaymentProviderName | null {
   const explicit = String(process.env['PAYMENT_PROVIDER'] || '').trim().toLowerCase();
+  if (explicit === 'zero' && process.env['ZERO_API_KEY']?.trim()) return 'zero';
   if (explicit === 'moyasar' && process.env['MOYASAR_SECRET_KEY']?.trim()) return 'moyasar';
   if (explicit === 'stripe' && process.env['STRIPE_SECRET_KEY']?.trim()) return 'stripe';
+  if (process.env['ZERO_API_KEY']?.trim()) return 'zero';
   if (process.env['MOYASAR_SECRET_KEY']?.trim()) return 'moyasar';
   if (process.env['STRIPE_SECRET_KEY']?.trim()) return 'stripe';
   return null;
+}
+
+export function getZeroApiBaseUrl(): string {
+  const raw = String(process.env['ZERO_API_BASE_URL'] || 'https://zero.com.sa/api/v1').trim();
+  return raw.replace(/\/+$/, '');
+}
+
+export function extractZeroPaylinkResult(payload: unknown): { id: string; url: string } | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const root = payload as Record<string, unknown>;
+  const nested = root['data'] && typeof root['data'] === 'object' ? (root['data'] as Record<string, unknown>) : null;
+  const paylinkObj =
+    root['paylink'] && typeof root['paylink'] === 'object'
+      ? (root['paylink'] as Record<string, unknown>)
+      : nested?.['paylink'] && typeof nested['paylink'] === 'object'
+        ? (nested['paylink'] as Record<string, unknown>)
+        : null;
+  const candidate = paylinkObj || nested || root;
+  const rawId = candidate['id'] ?? candidate['paylink_id'] ?? root['id'] ?? '';
+  const rawUrl =
+    candidate['url'] ??
+    candidate['payment_url'] ??
+    candidate['checkout_url'] ??
+    candidate['link'] ??
+    root['url'] ??
+    root['payment_url'] ??
+    '';
+  const id = typeof rawId === 'string' || typeof rawId === 'number' ? String(rawId).trim() : '';
+  const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!id || !isValidCheckoutRedirectUrl(url)) return null;
+  return { id, url };
+}
+
+export function isZeroPaylinkStatusPaid(payload: unknown, expectedAmountDisplay: number): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const root = payload as Record<string, unknown>;
+  const nested = root['data'] && typeof root['data'] === 'object' ? (root['data'] as Record<string, unknown>) : null;
+  const target = nested || root;
+
+  const statusVal = String(
+    target['payment_status'] ?? target['status'] ?? root['payment_status'] ?? root['status'] ?? '',
+  )
+    .trim()
+    .toLowerCase();
+  const isPaidFlag =
+    target['paid'] === true ||
+    root['paid'] === true ||
+    ['paid', 'completed', 'succeeded', 'captured', 'success'].includes(statusVal);
+
+  if (!isPaidFlag) return false;
+
+  const rawAmount = target['amount'] ?? target['total'] ?? target['amount_paid'];
+  if (rawAmount !== undefined && rawAmount !== null && Number.isFinite(Number(rawAmount))) {
+    const num = Number(rawAmount);
+    // Zero paylinks normally express amount in SAR (e.g. 26.25), allow tiny rounding tolerance
+    if (num > 0 && num + 0.05 < expectedAmountDisplay) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function isValidCheckoutRedirectUrl(url: string | undefined): url is string {
@@ -78,6 +140,25 @@ export interface CreateCheckoutResult {
   checkoutUrl: string;
 }
 
+async function fetchZeroApi(path: string, init: RequestInit): Promise<Response> {
+  const apiKey = process.env['ZERO_API_KEY']!.trim();
+  const baseUrl = getZeroApiBaseUrl();
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${apiKey}`,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    ...((init.headers as Record<string, string> | undefined) || {}),
+  };
+  let res = await fetch(`${baseUrl}${path}`, { ...init, headers });
+  // Some Zero accounts expose store-scoped routes under /dashboard/:storeId/paylinks
+  const storeId = String(process.env['ZERO_STORE_ID'] || '').trim();
+  if (res.status === 404 && storeId && path.startsWith('/paylinks')) {
+    const storePath = `/dashboard/${encodeURIComponent(storeId)}${path}`;
+    res = await fetch(`${baseUrl}${storePath}`, { ...init, headers });
+  }
+  return res;
+}
+
 export async function createProviderCheckout(params: {
   invoice: BillingInvoiceDoc;
   description: string;
@@ -92,6 +173,55 @@ export async function createProviderCheckout(params: {
   const successUrl = `${cleanAppUrl}/api/payments/verify?invoice=${encodeURIComponent(invoice.id)}&t=${signedToken}`;
   const cancelUrl = `${cleanAppUrl}/?billing=cancelled&order=${encodeURIComponent(invoice.orderNumber)}`;
 
+  if (provider === 'zero') {
+    const body = {
+      title: `Q1 Host - ${invoice.orderNumber}`.slice(0, 120),
+      description: description.slice(0, 240),
+      amount: invoice.displayAmount,
+      currency: invoice.currency,
+      success_url: successUrl,
+      cancel_url: cancelUrl,
+      back_url: cancelUrl,
+      callback_url: `${cleanAppUrl}/api/payments/webhook?invoice=${encodeURIComponent(invoice.id)}&t=${signedToken}`,
+      metadata: {
+        invoice_id: invoice.id,
+        order_number: invoice.orderNumber,
+        user_id: invoice.userId,
+      },
+    };
+    const res = await fetchZeroApi('/paylinks', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok) {
+      const msg =
+        parsed && typeof parsed === 'object'
+          ? String(
+              (parsed as Record<string, unknown>)['message'] ||
+                (parsed as Record<string, unknown>)['error'] ||
+                '',
+            )
+          : '';
+      throw new Error(msg || `تعذر إنشاء رابط دفع من متجر Zero (${res.status}).`);
+    }
+    const result = extractZeroPaylinkResult(parsed);
+    if (!result) {
+      throw new Error('استجابة متجر Zero لم تتضمن رابط دفع صالح.');
+    }
+    return {
+      provider: 'zero',
+      providerPaymentId: result.id,
+      checkoutUrl: result.url,
+    };
+  }
+
   if (provider === 'moyasar') {
     const secret = process.env['MOYASAR_SECRET_KEY']!.trim();
     const authHeader = `Basic ${Buffer.from(`${secret}:`).toString('base64')}`;
@@ -105,8 +235,8 @@ export async function createProviderCheckout(params: {
         amount: invoice.amountCents,
         currency: invoice.currency,
         description: description.slice(0, 200),
-        callback_url: `${cleanAppUrl}/api/payments/webhook`,
-        back_url: successUrl,
+        callback_url: `${cleanAppUrl}/api/payments/webhook?invoice=${encodeURIComponent(invoice.id)}&t=${signedToken}`,
+        back_url: cancelUrl,
         success_url: successUrl,
         metadata: {
           invoice_id: invoice.id,
@@ -167,6 +297,17 @@ export async function createProviderCheckout(params: {
  */
 export async function verifyProviderInvoicePaid(invoice: BillingInvoiceDoc): Promise<boolean> {
   if (!invoice.providerPaymentId) return false;
+
+  if (invoice.provider === 'zero') {
+    const apiKey = process.env['ZERO_API_KEY']?.trim();
+    if (!apiKey) return false;
+    const res = await fetchZeroApi(`/paylinks/${encodeURIComponent(invoice.providerPaymentId)}`, {
+      method: 'GET',
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as unknown;
+    return isZeroPaylinkStatusPaid(data, invoice.displayAmount);
+  }
 
   if (invoice.provider === 'moyasar') {
     const secret = process.env['MOYASAR_SECRET_KEY']?.trim();
@@ -272,11 +413,13 @@ export function renderInvoiceHtml(params: {
         ? '#F87171'
         : '#FBBF24';
   const typeLabel =
-    invoice.type === 'upgrade'
-      ? `ترقية باقة${previousPlanNameAr ? ` (${previousPlanNameAr} ← ${planNameAr})` : ''}`
-      : invoice.type === 'renew'
-        ? 'تجديد اشتراك'
-        : 'اشتراك جديد';
+    invoice.type === 'wallet_topup'
+      ? 'شحن رصيد المحفظة'
+      : invoice.type === 'upgrade'
+        ? `ترقية باقة${previousPlanNameAr ? ` (${previousPlanNameAr} ← ${planNameAr})` : ''}`
+        : invoice.type === 'renew'
+          ? 'تجديد اشتراك'
+          : 'اشتراك جديد';
   const createdStr = new Date(invoice.createdAtMs).toLocaleString('ar-SA');
   const paidStr = invoice.paidAtMs ? new Date(invoice.paidAtMs).toLocaleString('ar-SA') : '—';
   const expiresStr = invoice.targetExpiresAtMs

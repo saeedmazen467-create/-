@@ -4,11 +4,16 @@ import {
   Archive,
   ArrowLeftRight,
   ArrowRight,
+  BookOpen,
+  Check,
+  Copy,
   CreditCard,
   ExternalLink,
   Gauge,
+  Gift,
   KeyRound,
   LayoutGrid,
+  LifeBuoy,
   LogOut,
   Menu,
   Play,
@@ -19,6 +24,7 @@ import {
   Shield,
   Square,
   Store,
+  Wallet,
   X,
 } from 'lucide-react';
 import JSZip from 'jszip';
@@ -53,7 +59,9 @@ import {
   createBotApi,
   fetchBillingStatusApi,
   fetchMyBots,
+  payWithWalletApi,
   redeemCodeApi,
+  topupWalletApi,
   transferBotOwnershipApi,
   updateBotPowerApi,
 } from '../services/apiClient';
@@ -61,8 +69,11 @@ import { isValidDiscordSnowflake } from '../utils/accessControl';
 import { CreateBotModal } from './CreateBotModal';
 import { BotDetailConsole } from './BotDetailConsole';
 import { AdminPanel } from './AdminPanel';
+import { PublicStatusModal } from './PublicStatusModal';
+import { QuickStartGuideModal } from './QuickStartGuideModal';
+import { SupportTicketsView } from './SupportTicketsView';
 
-type HubView = 'panels' | 'status' | 'templates' | 'quotas' | 'admin';
+type HubView = 'panels' | 'status' | 'templates' | 'tickets' | 'quotas' | 'admin';
 
 interface DashboardShellProps {
   user: DiscordUserProfile;
@@ -117,6 +128,12 @@ export function DashboardShell({
   const [billingBusyKey, setBillingBusyKey] = useState<string | null>(null);
   const [billingNotice, setBillingNotice] = useState<{ type: 'ok' | 'err'; text: string; invoiceUrl?: string } | null>(null);
 
+  // Wallet, Referral, Quick Start Guide & Server Status modals
+  const [walletTopupAmount, setWalletTopupAmount] = useState('50');
+  const [refCopied, setRefCopied] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [statusModalOpen, setStatusModalOpen] = useState(false);
+
   const reloadBots = async () => {
     try {
       const res = await fetchMyBots();
@@ -148,7 +165,7 @@ export function DashboardShell({
 
   const handleBillingCheckout = async (
     key: string,
-    payload: { planId: 'starter' | 'pro' | 'enterprise'; billingCycle: 'monthly' | 'quarterly' | 'yearly'; type: 'renew' | 'upgrade' },
+    payload: { planId: 'starter' | 'pro' | 'enterprise'; billingCycle: 'monthly' | 'quarterly' | 'yearly'; type: 'new' | 'renew' | 'upgrade' },
   ) => {
     setBillingNotice(null);
     setBillingBusyKey(key);
@@ -161,7 +178,7 @@ export function DashboardShell({
       }
       setBillingNotice({
         type: 'ok',
-        text: `تم إنشاء الفاتورة رقم ${res.invoice.orderNumber}. افتح الفاتورة أو فعّل بوابة الدفع في .env (Moyasar أو Stripe) للتحويل التلقائي لصفحة الدفع.`,
+        text: `تم إنشاء الفاتورة رقم ${res.invoice.orderNumber}. افتح الفاتورة أو فعّل مفتاح متجر Zero (ZERO_API_KEY) في .env للتحويل التلقائي لصفحة الدفع.`,
         invoiceUrl: res.invoiceUrl,
       });
     } catch (err) {
@@ -174,18 +191,93 @@ export function DashboardShell({
     }
   };
 
+  const handleWalletTopup = async (amountSar: number) => {
+    if (!Number.isFinite(amountSar) || amountSar < 5 || amountSar > 10000) {
+      setBillingNotice({ type: 'err', text: 'يرجى إدخال مبلغ شحن صحيح بين 5 و 10,000 ر.س.' });
+      return;
+    }
+    setBillingNotice(null);
+    setBillingBusyKey(`topup-${amountSar}`);
+    try {
+      const res = await topupWalletApi(amountSar);
+      await reloadBilling();
+      if (res.checkoutUrl && /^https?:\/\//i.test(res.checkoutUrl)) {
+        window.location.href = res.checkoutUrl;
+        return;
+      }
+      setBillingNotice({
+        type: 'ok',
+        text: `تم إنشاء فاتورة شحن المحفظة رقم ${res.invoice.orderNumber} بمبلغ ${amountSar.toFixed(2)} ر.س. افتح الفاتورة لإتمام السداد.`,
+        invoiceUrl: res.invoiceUrl,
+      });
+    } catch (err) {
+      setBillingNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر إنشاء رابط شحن المحفظة.',
+      });
+    } finally {
+      setBillingBusyKey(null);
+    }
+  };
+
+  const handlePayWithWallet = async (
+    key: string,
+    payload: { planId: 'starter' | 'pro' | 'enterprise'; billingCycle: 'monthly' | 'quarterly' | 'yearly'; type: 'new' | 'renew' | 'upgrade' },
+  ) => {
+    setBillingNotice(null);
+    setBillingBusyKey(key);
+    try {
+      const res = await payWithWalletApi(payload);
+      await reloadBilling();
+      await onRefreshAuth();
+      setBillingNotice({
+        type: 'ok',
+        text: `تم الدفع من المحفظة بنجاح وتفعيل اشتراكك! رصيدك المتبقي: ${res.walletBalanceSar.toFixed(2)} ر.س.`,
+      });
+    } catch (err) {
+      setBillingNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر الدفع من المحفظة.',
+      });
+    } finally {
+      setBillingBusyKey(null);
+    }
+  };
+
   const selectedBot = bots.find((b) => b.id === selectedBotId) || null;
   const onlineCount = bots.filter((b) => b.status === 'online').length;
   const usedRamMb = bots.reduce((acc, b) => acc + b.ramLimitMb, 0);
-  const maxBots = subscription?.maxBots ?? (isAdmin ? 20 : 2);
+  const maxBots = subscription?.maxBots ?? (isAdmin ? 20 : 0);
   const remainingDays = isAdmin && !subscription ? 999 : getRemainingDays(subscription);
+  const hasOwnActivePlan = isAdmin || Boolean(subscription && subscription.status === 'active' && remainingDays > 0);
+  const isCollabOnly = !hasOwnActivePlan;
+
+  useEffect(() => {
+    if (isCollabOnly) return;
+    try {
+      if (!window.localStorage.getItem('q1_guide_seen')) {
+        setGuideOpen(true);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [isCollabOnly]);
+
+  const closeGuideModal = () => {
+    setGuideOpen(false);
+    try {
+      window.localStorage.setItem('q1_guide_seen', '1');
+    } catch {
+      // ignore storage errors
+    }
+  };
   const planName = subscription
     ? plans.find((p) => p.id === subscription.planId)?.nameAr || subscription.planId
     : isOwner
       ? 'مالك المنصة'
       : isAdmin
         ? 'إدارة المنصة'
-        : 'غير محدد';
+        : 'مطور مشترك';
 
   const filteredBots = filterBots(bots, searchQuery, statusFilter);
 
@@ -316,17 +408,23 @@ export function DashboardShell({
     }
   };
 
-  const canUseTemplates = isAdmin || subscription?.allowTemplates !== false;
+  const canUseTemplates = !isCollabOnly && (isAdmin || subscription?.allowTemplates !== false);
 
-  const navItems: { id: HubView; label: string; icon: typeof Server; count?: number }[] = [
-    { id: 'panels', label: 'لوحات البوتات', icon: Server, count: bots.length },
-    { id: 'status', label: 'حالة وجاهزية البوتات', icon: Activity },
-    ...(canUseTemplates
-      ? [{ id: 'templates' as const, label: 'متجر القوالب الجاهزة', icon: Store, count: TEMPLATE_STORE_ITEMS.length }]
-      : []),
-    { id: 'quotas', label: 'الاشتراك والفواتير', icon: CreditCard },
-    ...(isAdmin ? [{ id: 'admin' as const, label: 'لوحة الإدارة', icon: Shield }] : []),
-  ];
+  const navItems: { id: HubView; label: string; icon: typeof Server; count?: number }[] = isCollabOnly
+    ? [
+        { id: 'panels', label: 'لوحات البوتات', icon: Server, count: bots.length },
+        { id: 'quotas', label: 'الاشتراك والفواتير', icon: CreditCard },
+      ]
+    : [
+        { id: 'panels', label: 'لوحات البوتات', icon: Server, count: bots.length },
+        { id: 'status', label: 'حالة وجاهزية البوتات', icon: Activity },
+        ...(canUseTemplates
+          ? [{ id: 'templates' as const, label: 'متجر القوالب الجاهزة', icon: Store, count: TEMPLATE_STORE_ITEMS.length }]
+          : []),
+        { id: 'tickets', label: 'تذاكر الدعم الفني', icon: LifeBuoy },
+        { id: 'quotas', label: 'الاشتراك والفواتير', icon: CreditCard },
+        ...(isAdmin ? [{ id: 'admin' as const, label: 'لوحة الإدارة', icon: Shield }] : []),
+      ];
 
   const handleNav = (id: HubView) => {
     setView(id);
@@ -388,22 +486,24 @@ export function DashboardShell({
           })}
         </nav>
 
-        {/* Primary Create & Import Actions matching Screenshot 2 */}
-        <div className="space-y-2 pt-1">
-          <button
-            type="button"
-            onClick={() => setCreateOpen(true)}
-            className="w-full py-2.5 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>إنشاء لوحة بوت جديدة</span>
-          </button>
-          <label className="w-full py-2.5 px-3 rounded-lg bg-[#0F1B1A] hover:bg-[#142624] border border-emerald-500/30 text-emerald-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer">
-            <Archive className="w-3.5 h-3.5" />
-            <span>استيراد مشروع ZIP</span>
-            <input type="file" accept=".zip" className="hidden" onChange={handleQuickZipNewBot} />
-          </label>
-        </div>
+        {/* Primary Create & Import Actions (hidden for collaborator-only accounts without a plan) */}
+        {!isCollabOnly && (
+          <div className="space-y-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setCreateOpen(true)}
+              className="w-full py-2.5 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>إنشاء لوحة بوت جديدة</span>
+            </button>
+            <label className="w-full py-2.5 px-3 rounded-lg bg-[#0F1B1A] hover:bg-[#142624] border border-emerald-500/30 text-emerald-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer">
+              <Archive className="w-3.5 h-3.5" />
+              <span>استيراد مشروع ZIP</span>
+              <input type="file" accept=".zip" className="hidden" onChange={handleQuickZipNewBot} />
+            </label>
+          </div>
+        )}
 
         {/* Quick Switcher Section matching Screenshot 2 */}
         <div className="pt-3 border-t border-[#1D2433]">
@@ -460,7 +560,7 @@ export function DashboardShell({
             <div className="min-w-0">
               <p className="text-slate-200 font-medium truncate">{user.globalName || user.username}</p>
               <p className="text-[11px] text-blue-400 truncate">
-                {planName} · {isAdmin && !subscription ? 'صلاحية كاملة' : `${remainingDays}ي`}
+                {planName} · {isAdmin && !subscription ? 'صلاحية كاملة' : isCollabOnly ? 'بدون باقة' : `${remainingDays}ي`}
               </p>
             </div>
           </div>
@@ -472,6 +572,27 @@ export function DashboardShell({
           >
             <LogOut className="w-4 h-4" />
           </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => setStatusModalOpen(true)}
+            className="py-1.5 px-2 rounded-lg bg-[#121722] hover:bg-[#182032] border border-[#232C3E] text-[11px] text-emerald-400 flex items-center justify-center gap-1 cursor-pointer"
+          >
+            <Activity className="w-3 h-3" />
+            <span>حالة الخوادم</span>
+          </button>
+          {!isCollabOnly && (
+            <button
+              type="button"
+              onClick={() => setGuideOpen(true)}
+              className="py-1.5 px-2 rounded-lg bg-[#121722] hover:bg-[#182032] border border-[#232C3E] text-[11px] text-blue-300 flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <BookOpen className="w-3 h-3" />
+              <span>دليل البداية</span>
+            </button>
+          )}
         </div>
 
         <button
@@ -519,14 +640,16 @@ export function DashboardShell({
               </button>
               <span className="text-sm font-semibold text-white truncate">مركز إدارة اللوحات</span>
             </div>
-            <button
-              type="button"
-              onClick={() => setCreateOpen(true)}
-              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>لوحة جديدة</span>
-            </button>
+            {!isCollabOnly && (
+              <button
+                type="button"
+                onClick={() => setCreateOpen(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>لوحة جديدة</span>
+              </button>
+            )}
           </header>
         )}
 
@@ -602,7 +725,7 @@ export function DashboardShell({
                 ))}
               </div>
             </div>
-          ) : view === 'status' ? (
+          ) : view === 'status' && !isCollabOnly ? (
             <div className="space-y-6">
               <div>
                 <h1 className="text-2xl font-bold text-white tracking-tight">حالة وجاهزية البوتات</h1>
@@ -674,6 +797,8 @@ export function DashboardShell({
                 </table>
               </div>
             </div>
+          ) : view === 'tickets' && !isCollabOnly ? (
+            <SupportTicketsView />
           ) : view === 'quotas' ? (
             <div className="space-y-6">
               <div>
@@ -737,25 +862,34 @@ export function DashboardShell({
                       >
                         {isAdmin && !subscription
                           ? 'صلاحية كاملة'
-                          : remainingDays <= 0
-                            ? 'منتهي'
-                            : remainingDays <= 3
-                              ? `ينتهي قريباً (${remainingDays} ${remainingDays === 1 ? 'يوم' : 'أيام'})`
-                              : `نشط (${remainingDays} يوم متبقٍ)`}
+                          : !subscription
+                            ? 'وصول مشترك (بدون باقة)'
+                            : remainingDays <= 0
+                              ? 'منتهي'
+                              : remainingDays <= 3
+                                ? `ينتهي قريباً (${remainingDays} ${remainingDays === 1 ? 'يوم' : 'أيام'})`
+                                : `نشط (${remainingDays} يوم متبقٍ)`}
                       </span>
                     </div>
                   </div>
 
                   <div className="space-y-4">
-                    <div>
-                      <div className="flex justify-between text-xs mb-1.5">
-                        <span className="text-slate-400">عدد البوتات المستضافة</span>
-                        <span className="font-mono text-white tabular-nums" dir="ltr">{bots.length} / {maxBots}</span>
+                    {!subscription && !isAdmin ? (
+                      <div className="flex justify-between text-xs">
+                        <span className="text-slate-400">البوتات المشتركة معك</span>
+                        <span className="font-mono text-white tabular-nums">{bots.length}</span>
                       </div>
-                      <div className="h-2 rounded-full bg-[#070A0F] overflow-hidden">
-                        <div className="h-full bg-blue-600" style={{ width: `${Math.min(100, (bots.length / Math.max(1, maxBots)) * 100)}%` }} />
+                    ) : (
+                      <div>
+                        <div className="flex justify-between text-xs mb-1.5">
+                          <span className="text-slate-400">عدد البوتات المستضافة</span>
+                          <span className="font-mono text-white tabular-nums" dir="ltr">{bots.length} / {maxBots}</span>
+                        </div>
+                        <div className="h-2 rounded-full bg-[#070A0F] overflow-hidden">
+                          <div className="h-full bg-blue-600" style={{ width: `${Math.min(100, (bots.length / Math.max(1, maxBots)) * 100)}%` }} />
+                        </div>
                       </div>
-                    </div>
+                    )}
                     <div className="pt-2 flex flex-wrap items-center justify-between gap-3 text-xs border-t border-[#1E2534]">
                       <span className="text-slate-400">النسخ الاحتياطي</span>
                       <span className="text-slate-100 font-medium">
@@ -789,6 +923,32 @@ export function DashboardShell({
                               : 'سداد وتجديد الشهر القادم'}
                           </span>
                         </button>
+                        {(billing?.walletBalanceSar || 0) > 0 && (
+                          <button
+                            type="button"
+                            disabled={billingBusyKey === 'wallet-renew'}
+                            onClick={() =>
+                              void handlePayWithWallet('wallet-renew', {
+                                planId: subscription.planId,
+                                billingCycle: 'monthly',
+                                type: 'renew',
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            <Wallet className="w-3.5 h-3.5" />
+                            <span>{billingBusyKey === 'wallet-renew' ? 'جاري السداد...' : 'تجديد من المحفظة'}</span>
+                          </button>
+                        )}
+                        {billing?.invoices.find((i) => i.status === 'pending' && i.checkoutUrl)?.checkoutUrl && (
+                          <a
+                            href={billing.invoices.find((i) => i.status === 'pending' && i.checkoutUrl)!.checkoutUrl!}
+                            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>إتمام السداد الآن</span>
+                          </a>
+                        )}
                         {billing?.invoices[0]?.invoiceUrl && (
                           <a
                             href={billing.invoices[0].invoiceUrl}
@@ -800,6 +960,37 @@ export function DashboardShell({
                             <span>آخر فاتورة</span>
                           </a>
                         )}
+                      </div>
+                    )}
+                    {!subscription && !isAdmin && (
+                      <div className="pt-3 border-t border-[#1E2534] space-y-2.5">
+                        <p className="text-xs text-slate-400">
+                          لديك وصول مشترك إلى البوتات المضافة لك فقط. اختر باقة إذا أردت استضافة بوتاتك الخاصة:
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          {plans.map((p) => {
+                            const sar = (Math.round(p.priceMonthlyUsd * 3.75 * 100) / 100).toFixed(2);
+                            const key = `new-${p.id}`;
+                            return (
+                              <button
+                                key={p.id}
+                                type="button"
+                                disabled={billingBusyKey === key}
+                                onClick={() =>
+                                  void handleBillingCheckout(key, {
+                                    planId: p.id,
+                                    billingCycle: 'monthly',
+                                    type: 'new',
+                                  })
+                                }
+                                className="p-3 rounded-lg bg-[#0A0D12] hover:bg-[#141A26] border border-[#232D3F] hover:border-blue-500/60 text-right cursor-pointer disabled:opacity-50"
+                              >
+                                <p className="text-xs font-semibold text-white">{p.nameAr}</p>
+                                <p className="text-[11px] text-blue-400 font-mono mt-1">{sar} ر.س / شهر</p>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -868,26 +1059,169 @@ export function DashboardShell({
                               <span className="text-xs font-sans font-normal text-slate-400 mr-1.5">فرق السعر فقط</span>
                             </p>
                           </div>
-                          <button
-                            type="button"
-                            disabled={billingBusyKey === key}
-                            onClick={() =>
-                              void handleBillingCheckout(key, {
-                                planId: opt.planId,
-                                billingCycle: 'monthly',
-                                type: 'upgrade',
-                              })
-                            }
-                            className="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
-                          >
-                            {billingBusyKey === key ? 'جاري تجهيز رابط الدفع...' : `ترقية الآن ودفع ${opt.payAmount.toFixed(2)} ${sym}`}
-                          </button>
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <button
+                              type="button"
+                              disabled={billingBusyKey === key}
+                              onClick={() =>
+                                void handleBillingCheckout(key, {
+                                  planId: opt.planId,
+                                  billingCycle: 'monthly',
+                                  type: 'upgrade',
+                                })
+                              }
+                              className="flex-1 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                            >
+                              {billingBusyKey === key ? 'جاري تجهيز رابط الدفع...' : `ترقية الآن ودفع ${opt.payAmount.toFixed(2)} ${sym}`}
+                            </button>
+                            {(billing?.walletBalanceSar || 0) >= opt.payAmount && opt.currency === 'SAR' && (
+                              <button
+                                type="button"
+                                disabled={billingBusyKey === `wallet-${key}`}
+                                onClick={() =>
+                                  void handlePayWithWallet(`wallet-${key}`, {
+                                    planId: opt.planId,
+                                    billingCycle: 'monthly',
+                                    type: 'upgrade',
+                                  })
+                                }
+                                className="px-3.5 py-2.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                <Wallet className="w-3.5 h-3.5 inline ml-1" />
+                                من المحفظة
+                              </button>
+                            )}
+                          </div>
                         </div>
                       );
                     })}
                   </div>
                 </section>
               )}
+
+              {/* Wallet (SAR) & Referral Program Cards */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                <section className="lg:col-span-7 bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Wallet className="w-5 h-5 text-emerald-400" />
+                      <div>
+                        <h2 className="text-sm font-bold text-white">المحفظة المالية (ر.س)</h2>
+                        <p className="text-[11px] text-slate-400">اشحن رصيدك وسدد التجديد أو الترقية بضغطة زر.</p>
+                      </div>
+                    </div>
+                    <p className="text-2xl font-bold font-mono text-emerald-400 tabular-nums" dir="ltr">
+                      {(billing?.walletBalanceSar || 0).toFixed(2)} SAR
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[25, 50, 100].map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        disabled={billingBusyKey === `topup-${amt}`}
+                        onClick={() => void handleWalletTopup(amt)}
+                        className="px-3.5 py-2 rounded-lg bg-[#0A0D12] hover:bg-[#171E2B] border border-[#283246] text-xs font-medium text-slate-200 cursor-pointer disabled:opacity-50"
+                      >
+                        شحن {amt} ر.س
+                      </button>
+                    ))}
+                    <div className="flex items-center gap-1.5 flex-1 min-w-[160px]">
+                      <input
+                        type="number"
+                        min={5}
+                        max={10000}
+                        step="1"
+                        dir="ltr"
+                        value={walletTopupAmount}
+                        onChange={(e) => setWalletTopupAmount(e.target.value)}
+                        placeholder="50"
+                        className="w-24 px-3 py-2 rounded-lg bg-[#0A0D12] border border-[#283246] text-xs font-mono text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={billingBusyKey !== null}
+                        onClick={() => void handleWalletTopup(Number(walletTopupAmount))}
+                        className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        شحن مبلغ مخصص
+                      </button>
+                    </div>
+                  </div>
+
+                  {billing?.walletTransactions && billing.walletTransactions.length > 0 && (
+                    <div className="border-t border-[#1E2534] pt-3 space-y-2 max-h-40 overflow-y-auto">
+                      {billing.walletTransactions.slice(0, 6).map((tx) => (
+                        <div key={tx.id} className="flex items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-300 truncate">{tx.noteAr}</span>
+                          <span
+                            className={`font-mono shrink-0 ${tx.amountSar >= 0 ? 'text-emerald-400' : 'text-red-400'}`}
+                            dir="ltr"
+                          >
+                            {tx.amountSar >= 0 ? '+' : ''}
+                            {tx.amountSar.toFixed(2)} ر.س
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                <section className="lg:col-span-5 bg-[#11151E] border border-[#1E2534] rounded-xl p-6 space-y-4">
+                  <div className="flex items-center gap-2">
+                    <Gift className="w-5 h-5 text-blue-400" />
+                    <div>
+                      <h2 className="text-sm font-bold text-white">برنامج الإحالات والعمولات</h2>
+                      <p className="text-[11px] text-slate-400">
+                        شارك رابطك واكسب{' '}
+                        <span className="text-blue-300 font-semibold">{billing?.referralStats?.rewardPercent ?? 10}%</span>{' '}
+                        رصيد محفظة عن كل اشتراك مدفوع.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 text-center">
+                    <div className="p-3 rounded-lg bg-[#0A0D12] border border-[#1E2534]">
+                      <p className="text-[11px] text-slate-400">العملاء المُحالين</p>
+                      <p className="text-lg font-bold text-white font-mono mt-0.5">
+                        {billing?.referralStats?.referredCount ?? 0}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#0A0D12] border border-[#1E2534]">
+                      <p className="text-[11px] text-slate-400">الأرباح المكتسبة</p>
+                      <p className="text-lg font-bold text-emerald-400 font-mono mt-0.5" dir="ltr">
+                        {(billing?.referralStats?.earnedSar ?? 0).toFixed(2)} ر.س
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      dir="ltr"
+                      value={billing?.referralStats?.inviteLink || `${window.location.origin}/?ref=${billing?.referralCode || '...'}`}
+                      className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#0A0D12] border border-[#283246] text-[11px] font-mono text-slate-200"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const url = billing?.referralStats?.inviteLink || '';
+                        if (!url) return;
+                        void navigator.clipboard.writeText(url).then(() => {
+                          setRefCopied(true);
+                          setTimeout(() => setRefCopied(false), 1800);
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium shrink-0 cursor-pointer"
+                    >
+                      {refCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{refCopied ? 'تم النسخ' : 'نسخ'}</span>
+                    </button>
+                  </div>
+                </section>
+              </div>
 
               {/* Invoices & Order History */}
               <section className="bg-[#11151E] border border-[#1E2534] rounded-xl overflow-hidden">
@@ -918,7 +1252,13 @@ export function DashboardShell({
                             <tr key={inv.id}>
                               <td className="px-5 py-3 font-mono text-slate-200" dir="ltr">{inv.orderNumber}</td>
                               <td className="px-4 py-3 text-slate-300">
-                                {inv.type === 'upgrade' ? 'ترقية باقة' : inv.type === 'renew' ? 'تجديد' : 'اشتراك جديد'}
+                                {inv.type === 'wallet_topup'
+                                  ? 'شحن محفظة'
+                                  : inv.type === 'upgrade'
+                                    ? 'ترقية باقة'
+                                    : inv.type === 'renew'
+                                      ? 'تجديد'
+                                      : 'اشتراك جديد'}
                               </td>
                               <td className="px-4 py-3 text-white font-medium">
                                 {plans.find((p) => p.id === inv.planId)?.nameAr || inv.planId}
@@ -1209,6 +1549,8 @@ export function DashboardShell({
         usedRamMb={usedRamMb}
         onCreate={handleCreateBot}
       />
+      <QuickStartGuideModal open={guideOpen} onClose={closeGuideModal} />
+      <PublicStatusModal open={statusModalOpen} onClose={() => setStatusModalOpen(false)} />
 
       {/* Quick Bot Ownership Transfer Modal */}
       {transferTargetBot && (

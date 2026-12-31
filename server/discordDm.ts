@@ -147,3 +147,35 @@ export async function sendSubscriptionExpiredDm(params: {
     timestamp: new Date().toISOString(),
   });
 }
+
+export async function sendManualPaymentRequestDm(params: {
+  discordUserId: string;
+  planNameAr: string;
+  remainingDays: number;
+  invoice: BillingInvoiceDoc;
+  paymentOrInvoiceUrl: string;
+  invoiceAbsoluteUrl: string;
+}) {
+  const { discordUserId, planNameAr, remainingDays, invoice, paymentOrInvoiceUrl, invoiceAbsoluteUrl } = params;
+  const currencySymbol = invoice.currency === 'SAR' ? 'ر.س' : '$';
+  const daysText =
+    remainingDays <= 0
+      ? 'منتهي حالياً'
+      : `متبقي ${remainingDays} ${remainingDays === 1 ? 'يوم' : 'أيام'}`;
+
+  return sendDiscordDmEmbed(discordUserId, {
+    title: '💳 طلب سداد اشتراك — Q1 Host',
+    description: `أهلاً بك! تطلب منك إدارة **Q1 Host** سداد مبلغ تجديد باقة **${planNameAr}** عبر رابط الدفع المباشر بالأسفل لتفعيل/تمديد اشتراكك فوراً.`,
+    color: 0x2563eb,
+    fields: [
+      { name: 'رقم الطلب', value: `\`${invoice.orderNumber}\``, inline: true },
+      { name: 'المبلغ المطلوب', value: `${invoice.displayAmount.toFixed(2)} ${currencySymbol}`, inline: true },
+      { name: 'حالة الاشتراك', value: daysText, inline: true },
+      { name: 'رابط الدفع المباشر', value: `[اضغط هنا للدفع الآن](${paymentOrInvoiceUrl})`, inline: false },
+      { name: 'رابط الفاتورة', value: `[عرض الفاتورة](${invoiceAbsoluteUrl})`, inline: false },
+    ],
+    footer: { text: 'Q1 Host Store Billing' },
+    timestamp: new Date().toISOString(),
+  });
+}
+

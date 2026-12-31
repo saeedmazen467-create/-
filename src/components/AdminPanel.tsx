@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   ArrowLeftRight,
   Ban,
+  BarChart3,
   Check,
   Copy,
   ExternalLink,
@@ -52,15 +53,18 @@ import {
   adminGenerateCodeApi,
   adminInspectBotApi,
   adminMarkInvoicePaidApi,
+  adminRequestPaymentDmApi,
   adminReviewRequestApi,
+  adminSendInvoiceReminderApi,
   adminUnbanUserApi,
   fetchAdminOverview,
   removeAdminStaffApi,
   transferBotOwnershipApi,
   updateAdminPlan,
 } from '../services/apiClient';
+import { AdminExtrasPanel } from './AdminExtrasPanel';
 
-type AdminTab = 'overview' | 'bots' | 'clients' | 'plans' | 'staff' | 'bans' | 'requests';
+type AdminTab = 'overview' | 'bots' | 'clients' | 'plans' | 'staff' | 'bans' | 'requests' | 'reports';
 
 interface AdminPanelProps {
   currentUser: DiscordUserProfile;
@@ -482,6 +486,7 @@ export function AdminPanel({
     { id: 'staff', label: 'إدارة الفريق', icon: UserPlus, count: data?.stats.staffCount },
     { id: 'bans', label: 'الحظر', icon: Ban, count: data?.stats.bannedUsers },
     { id: 'requests', label: 'الطلبات والأكواد', icon: KeyRound, count: data?.stats.pendingRequests },
+    { id: 'reports', label: 'التقارير والتذاكر والسجلات', icon: BarChart3 },
   ];
 
   const filteredBots = (data?.bots || []).filter((b) => {
@@ -695,6 +700,9 @@ export function AdminPanel({
           </div>
         </div>
       )}
+
+      {/* ================= TAB: REPORTS, TICKETS, AUDIT & DB BACKUPS ================= */}
+      {tab === 'reports' && <AdminExtrasPanel />}
 
       {/* ================= TAB: ALL BOTS ACROSS ALL CLIENTS ================= */}
       {tab === 'bots' && data && (
@@ -1115,6 +1123,36 @@ export function AdminPanel({
                           >
                             اشتراك
                           </button>
+                          {sub && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const res = await adminRequestPaymentDmApi(u.profile.discordId);
+                                  if (res.dmSent) {
+                                    showOk(`تم إرسال طلب السداد ورابط الدفع (${res.invoice.orderNumber}) للعميل في خاص ديسكورد.`);
+                                  } else {
+                                    showErr(
+                                      new Error(
+                                        `تم إنشاء الفاتورة ${res.invoice.orderNumber}${res.checkoutUrl ? ' ورابط الدفع' : ''} لكن تعذر إرسال الخاص (${res.dmReason || 'تأكد من DISCORD_BOT_TOKEN وأن الخاص مفتوح'}).`,
+                                      ),
+                                      'تعذر إرسال رسالة ديسكورد.',
+                                    );
+                                  }
+                                  await loadInvoices();
+                                } catch (err) {
+                                  showErr(err, 'تعذر إنشاء طلب السداد.');
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg border border-emerald-500/35 text-xs text-emerald-400 hover:bg-emerald-500/15 cursor-pointer disabled:opacity-50"
+                            >
+                              طلب سداد بالخاص
+                            </button>
+                          )}
                           {sub && sub.status === 'active' && (
                             <button
                               type="button"
@@ -1537,7 +1575,7 @@ export function AdminPanel({
                             </span>
                           </td>
                           <td className="px-5 py-3">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <a
                                 href={inv.invoiceUrl}
                                 target="_blank"
@@ -1547,6 +1585,45 @@ export function AdminPanel({
                                 <ExternalLink className="w-3 h-3" />
                                 <span>الفاتورة</span>
                               </a>
+                              {inv.status === 'pending' && inv.checkoutUrl && (
+                                <a
+                                  href={inv.checkoutUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-sky-400 hover:text-sky-300 inline-flex items-center gap-1"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>رابط الدفع</span>
+                                </a>
+                              )}
+                              {inv.status === 'pending' && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      const res = await adminSendInvoiceReminderApi(inv.id);
+                                      if (res.dmSent) {
+                                        showOk(`تم إرسال طلب السداد للطلب ${inv.orderNumber} في خاص ديسكورد.`);
+                                      } else {
+                                        showErr(
+                                          new Error(`تعذر إرسال الخاص (${res.dmReason || 'تأكد من DISCORD_BOT_TOKEN وأن الخاص مفتوح'}).`),
+                                          'تعذر إرسال رسالة ديسكورد.',
+                                        );
+                                      }
+                                      await loadInvoices();
+                                    } catch (err) {
+                                      showErr(err, 'تعذر إرسال طلب السداد.');
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/20 text-blue-300 font-medium cursor-pointer disabled:opacity-50"
+                                >
+                                  إرسال بالخاص
+                                </button>
+                              )}
                               {inv.status === 'pending' && (
                                 <button
                                   type="button"

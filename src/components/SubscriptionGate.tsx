@@ -157,7 +157,7 @@ export function SubscriptionGate({
       }
       setReqFeedback({
         type: 'ok',
-        text: `تم إنشاء الطلب رقم ${res.invoice.orderNumber} والفاتورة بنجاح. فعّل مفتاح بوابة الدفع في .env (Moyasar أو Stripe) للتحويل التلقائي، أو افتح الفاتورة بالأسفل.`,
+        text: `تم إنشاء الطلب رقم ${res.invoice.orderNumber} والفاتورة بنجاح. فعّل مفتاح متجر Zero (ZERO_API_KEY) في .env للتحويل التلقائي لصفحة الدفع، أو افتح الفاتورة بالأسفل.`,
       });
     } catch (error) {
       setReqFeedback({
@@ -317,8 +317,8 @@ export function SubscriptionGate({
                       <p className="text-xs text-slate-400">
                         {plan.maxBots} بوتات · {plan.backupFrequencyAr}
                       </p>
-                      <p className="text-xs text-blue-400 font-mono tabular-nums mt-1.5" dir="ltr">
-                        ${plan.priceMonthlyUsd}/mo
+                      <p className="text-xs text-blue-400 font-mono tabular-nums mt-1.5">
+                        {(Math.round(plan.priceMonthlyUsd * 3.75 * 100) / 100).toFixed(2)} ر.س / شهر
                       </p>
                     </button>
                   );

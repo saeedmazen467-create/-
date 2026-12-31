@@ -880,3 +880,60 @@ export async function chatWithBotEngineer(input: ChatEngineerInput): Promise<{
   const proposedAction = buildValidatedChatAction(parsed, input.botWorkDir);
   return { replyAr, proposedAction };
 }
+
+const COMMAND_GEN_SCHEMA = {
+  type: 'object',
+  properties: {
+    filePath: { type: 'string' },
+    explanationAr: { type: 'string' },
+    code: { type: 'string' },
+  },
+  required: ['filePath', 'explanationAr', 'code'],
+} as const;
+
+export async function generateDiscordBotCommand(input: {
+  botName: string;
+  runtime: BotRuntime;
+  commandDescription: string;
+  existingFilePaths: string[];
+}): Promise<{ filePath: string; explanationAr: string; code: string }> {
+  const ai = getGeminiClient();
+  const ext = input.runtime === 'python312' ? 'py' : input.runtime === 'bun1' ? 'ts' : 'js';
+  const libHint =
+    input.runtime === 'python312'
+      ? 'discord.py (async/await, app_commands or commands.Bot)'
+      : 'discord.js v14 (CommonJS module.exports or SlashCommandBuilder)';
+
+  const prompt = [
+    `Bot name: ${input.botName}`,
+    `Runtime: ${input.runtime} (${libHint})`,
+    `Existing files: ${input.existingFilePaths.slice(0, 30).join(', ') || 'none'}`,
+    `User requested command: ${input.commandDescription}`,
+    `Generate a clean, secure, production-ready standalone command file (e.g. commands/example.${ext}) with safe error handling and Arabic replies where appropriate.`,
+    `Do NOT hardcode tokens or secrets. Do NOT use eval/exec/child_process.`,
+  ].join('\n');
+
+  const interaction = await callGeminiJsonWithFallback({
+    ai,
+    input: prompt,
+    systemInstruction:
+      'You are an expert Discord bot developer. Return ONLY valid JSON matching the schema with a safe relative filePath, concise Arabic explanationAr, and complete clean code.',
+    schema: COMMAND_GEN_SCHEMA as unknown as Record<string, unknown>,
+  });
+
+  const rawText = interaction.output_text?.trim();
+  if (!rawText) throw new Error('لم يرسل الذكاء الاصطناعي كود الأمر.');
+  const parsed = JSON.parse(rawText) as { filePath?: string; explanationAr?: string; code?: string };
+  const filePath = String(parsed.filePath || `commands/new_command.${ext}`).replace(/\\/g, '/').trim();
+  if (!isSafeBotRelativePath(filePath)) {
+    throw new Error('مسار الملف المقترح غير آمن.');
+  }
+  const code = String(parsed.code || '').trim();
+  if (!code) throw new Error('كود الأمر فارغ.');
+  return {
+    filePath,
+    explanationAr: String(parsed.explanationAr || 'تم توليد الأمر بنجاح جاهز للإضافة إلى ملفات البوت.'),
+    code,
+  };
+}
+

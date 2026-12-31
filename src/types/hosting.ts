@@ -95,8 +95,8 @@ export interface SubscriptionDoc {
   updatedAt?: number | unknown;
 }
 
-export type PaymentProviderName = 'moyasar' | 'stripe';
-export type InvoiceType = 'new' | 'renew' | 'upgrade';
+export type PaymentProviderName = 'zero' | 'moyasar' | 'stripe';
+export type InvoiceType = 'new' | 'renew' | 'upgrade' | 'wallet_topup';
 export type InvoiceStatus = 'pending' | 'paid' | 'failed' | 'expired';
 
 export interface BillingInvoiceDoc {
@@ -145,6 +145,29 @@ export interface BillingStatusResponse {
   remainingDays: number;
   upgradeOptions: UpgradeOption[];
   invoices: BillingInvoiceDoc[];
+  walletBalanceSar?: number;
+  walletTransactions?: WalletTransactionDoc[];
+  referralCode?: string;
+  referralStats?: ReferralStatsResponse;
+}
+
+export interface WalletTransactionDoc {
+  id: string;
+  userId: string;
+  type: 'topup' | 'purchase' | 'referral_reward' | 'admin_adjust';
+  amountSar: number;
+  balanceAfterSar: number;
+  noteAr: string;
+  referenceOrderNumber?: string;
+  createdAtMs: number;
+}
+
+export interface ReferralStatsResponse {
+  code: string;
+  referredCount: number;
+  earnedSar: number;
+  rewardPercent: number;
+  inviteLink: string;
 }
 
 export interface SubscriptionRequestDoc {
@@ -291,6 +314,8 @@ export interface AiDiagnosisResponse {
   analyzedAtMs: number;
 }
 
+export type AutoRestartSchedule = 'off' | 'daily_4am' | 'every_12h' | 'every_6h';
+
 export interface DiscordBotDoc {
   id: string;
   ownerId: string;
@@ -304,6 +329,15 @@ export interface DiscordBotDoc {
   ramLimitMb: number;
   cpuLimitPct: number;
   autoRestart: boolean;
+  autoRestartSchedule?: AutoRestartSchedule;
+  lastScheduledRestartAtMs?: number;
+  githubRepoUrl?: string;
+  githubBranch?: string;
+  lastGithubSyncAtMs?: number;
+  lastCrashExitCode?: number | null;
+  lastCrashSnippet?: string;
+  lastCrashAtMs?: number;
+  lastBackupAtMs?: number;
   guildCount: number;
   pingMs: number;
   uptimeSeconds: number;
@@ -314,6 +348,111 @@ export interface DiscordBotDoc {
   myPermissions?: BotCollaboratorPermissions;
   createdAt?: number | unknown;
   updatedAt?: number | unknown;
+}
+
+export interface BotBackupDoc {
+  id: string;
+  botId: string;
+  label: string;
+  reason: 'manual' | 'daily_auto' | 'pre_restore' | 'pre_github';
+  fileCount: number;
+  totalBytes: number;
+  createdBy: string;
+  createdAtMs: number;
+}
+
+export interface BotMetricPoint {
+  ts: number;
+  ramMb: number;
+  cpuPct: number;
+  online: boolean;
+}
+
+export interface CollaboratorInviteDoc {
+  token: string;
+  botId: string;
+  botName: string;
+  createdBy: string;
+  label: string;
+  permissions: BotCollaboratorPermissions;
+  expiresAtMs: number;
+  usedBy?: string;
+  usedAtMs?: number;
+  createdAtMs: number;
+}
+
+export type TicketStatus = 'open' | 'answered' | 'closed';
+
+export interface SupportTicketMessageDoc {
+  id: string;
+  senderId: string;
+  senderName: string;
+  isStaff: boolean;
+  body: string;
+  createdAtMs: number;
+}
+
+export interface SupportTicketDoc {
+  id: string;
+  ticketNumber: string;
+  userId: string;
+  userDisplayName: string;
+  subject: string;
+  category: 'technical' | 'billing' | 'general';
+  status: TicketStatus;
+  messages: SupportTicketMessageDoc[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface AdminAuditLogDoc {
+  id: string;
+  actorId: string;
+  actorName: string;
+  action: string;
+  targetType: 'user' | 'bot' | 'subscription' | 'invoice' | 'code' | 'plan' | 'staff' | 'ban' | 'ticket' | 'backup';
+  targetId: string;
+  summaryAr: string;
+  createdAtMs: number;
+}
+
+export interface AdminRevenueDayPoint {
+  date: string;
+  revenueSar: number;
+  orders: number;
+}
+
+export interface AdminRevenueReport {
+  todaySar: number;
+  monthSar: number;
+  totalSar: number;
+  paidCount: number;
+  renewCount: number;
+  topPlanId: PlanId | null;
+  topPlanNameAr: string;
+  dailySeries: AdminRevenueDayPoint[];
+}
+
+export interface DbBackupFileInfo {
+  fileName: string;
+  sizeBytes: number;
+  createdAtMs: number;
+}
+
+export interface PublicServerStatusResponse {
+  status: 'operational' | 'degraded';
+  uptimeSeconds: number;
+  serverRamUsedMb: number;
+  serverRamTotalMb: number;
+  totalBots: number;
+  onlineBots: number;
+  totalUsers: number;
+  services: Array<{
+    id: string;
+    nameAr: string;
+    state: 'operational' | 'degraded' | 'offline';
+  }>;
+  checkedAtMs: number;
 }
 
 export interface BotFileDoc {
@@ -353,6 +492,8 @@ export interface AuthMeResponse {
   subscription: SubscriptionDoc | null;
   requests: SubscriptionRequestDoc[];
   hasSharedBots?: boolean;
+  walletBalanceSar?: number;
+  referralCode?: string;
 }
 
 export interface AdminUserSummary {

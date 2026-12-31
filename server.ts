@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -90,9 +91,35 @@ import {
 import {
   isDiscordDmConfigured,
   sendExpiryReminderDm,
+  sendManualPaymentRequestDm,
   sendSubscriptionActivatedDm,
   sendSubscriptionExpiredDm,
 } from './server/discordDm.ts';
+import {
+  assignDiscordCustomerRole,
+  removeDiscordCustomerRole,
+} from './server/discordRoles.ts';
+import {
+  appendAuditLog,
+  buildAdminRevenueReport,
+  checkBotStorageQuota,
+  createRateLimiter,
+  generateInviteToken,
+  generateReferralCode,
+  getReferralRewardPercent,
+  listDbBackups,
+  notifyTicketsDiscordWebhook,
+  pullGithubRepoFiles,
+  readBotBackupSnapshot,
+  resolveSafeDbBackupPath,
+  runDailyDbBackup,
+  sampleProcessRamMb,
+  saveBotBackupSnapshot,
+  shouldRunScheduledRestart,
+} from './server/platformFeatures.ts';
+import {
+  generateDiscordBotCommand,
+} from './server/geminiHelper.ts';
 import {
   calculateUpgradeDiff,
   canCreateBot,
@@ -165,7 +192,63 @@ app.use(cookieParser());
 const db = loadDb();
 if (!db.userDevices) db.userDevices = {};
 if (!db.invoices) db.invoices = {};
+if (!db.wallets) db.wallets = {};
+if (!db.walletTransactions) db.walletTransactions = [];
+if (!db.referrals) db.referrals = {};
+if (!db.botBackups) db.botBackups = {};
+if (!db.collaboratorInvites) db.collaboratorInvites = {};
+if (!db.tickets) db.tickets = [];
+if (!db.adminAuditLogs) db.adminAuditLogs = [];
 hydrateSessions(db.sessions);
+
+// #30 Global API rate limiters (defend against flood & brute force)
+app.use('/api', createRateLimiter({ windowMs: 60_000, max: 180 }));
+app.use('/api/billing/checkout', createRateLimiter({ windowMs: 60_000, max: 15, message: 'محاولات دفع كثيرة، انتظر دقيقة.' }));
+app.use('/api/tickets', createRateLimiter({ windowMs: 60_000, max: 20, message: 'تم تجاوز حد إرسال التذاكر، انتظر دقيقة.' }));
+
+// #11 Rolling real RAM/CPU metric ring buffer per bot (in memory)
+const botMetricHistory = new Map<string, Array<{ ts: number; ramMb: number; cpuPct: number; online: boolean }>>();
+
+function ensureReferralAccount(discordId: string) {
+  if (!db.referrals) db.referrals = {};
+  if (!db.referrals[discordId]) {
+    db.referrals[discordId] = {
+      code: generateReferralCode(discordId),
+      referredCount: 0,
+      earnedSar: 0,
+      rewardedOrders: [],
+    };
+  }
+  return db.referrals[discordId];
+}
+
+function adjustUserWallet(params: {
+  userId: string;
+  amountSar: number;
+  type: 'topup' | 'purchase' | 'referral_reward' | 'admin_adjust';
+  noteAr: string;
+  referenceOrderNumber?: string;
+}): number {
+  if (!db.wallets) db.wallets = {};
+  if (!db.walletTransactions) db.walletTransactions = [];
+  const current = Number(db.wallets[params.userId] || 0);
+  const next = Math.max(0, Math.round((current + params.amountSar) * 100) / 100);
+  db.wallets[params.userId] = next;
+  db.walletTransactions.unshift({
+    id: `wtx_${crypto.randomBytes(6).toString('hex')}`,
+    userId: params.userId,
+    type: params.type,
+    amountSar: Math.round(params.amountSar * 100) / 100,
+    balanceAfterSar: next,
+    noteAr: params.noteAr,
+    referenceOrderNumber: params.referenceOrderNumber,
+    createdAtMs: Date.now(),
+  });
+  if (db.walletTransactions.length > 1000) {
+    db.walletTransactions = db.walletTransactions.slice(0, 1000);
+  }
+  return next;
+}
 
 function getRequestDeviceContext(req: Request): { deviceId: string; deviceHash: string; ipHash: string; isNewCookie: boolean } {
   const rawCookie = req.cookies?.[DEVICE_COOKIE_NAME] as unknown;
@@ -410,6 +493,9 @@ function buildAuthMePayload(discordId: string | null): AuthMeResponse {
     (b.collaborators || []).some((c) => c.discordId === discordId),
   );
 
+  const walletBalanceSar = Number(db.wallets?.[discordId] || 0);
+  const referralCode = ensureReferralAccount(discordId).code;
+
   return {
     authenticated: true,
     oauthConfigured: isOAuthConfigured(),
@@ -422,6 +508,8 @@ function buildAuthMePayload(discordId: string | null): AuthMeResponse {
     subscription,
     requests,
     hasSharedBots,
+    walletBalanceSar,
+    referralCode,
   };
 }
 
@@ -701,6 +789,15 @@ function createBotProcessCallbacks(botId: string) {
         target.status = 'error';
         target.pingMs = 0;
         target.uptimeSeconds = 0;
+        const recentLogs = (db.botLogs[target.id] || [])
+          .slice(-10)
+          .filter((l) => l.level === 'error' || l.level === 'warn')
+          .map((l) => l.message)
+          .join('\n')
+          .slice(0, 1200);
+        target.lastCrashExitCode = code;
+        target.lastCrashSnippet = recentLogs || `exit code: ${code ?? 'unknown'}${signal ? `, signal: ${signal}` : ''}`;
+        target.lastCrashAtMs = Date.now();
         appendLogInternal(
           target.id,
           'error',
@@ -1037,6 +1134,7 @@ app.post('/api/subscriptions/redeem', requireTrustedOrigin, requireAuth, require
     updatedAt: now,
   };
   saveDb();
+  void assignDiscordCustomerRole(ctx.discordId);
 
   res.json({ planId: entry.planId, durationDays: entry.durationDays, subscription: db.subscriptions[ctx.discordId] });
 });
@@ -1292,6 +1390,20 @@ app.patch('/api/bots/:botId', requireTrustedOrigin, requireAuth, requireBotWorks
     bot.startCommand = req.body.startCommand.trim().slice(0, 120);
   }
   if (typeof req.body?.autoRestart === 'boolean') bot.autoRestart = req.body.autoRestart;
+  if (['off', 'daily_4am', 'every_12h', 'every_6h'].includes(req.body?.autoRestartSchedule)) {
+    bot.autoRestartSchedule = req.body.autoRestartSchedule;
+  }
+  if (typeof req.body?.githubRepoUrl === 'string') {
+    const trimmed = req.body.githubRepoUrl.trim();
+    if (!trimmed) {
+      bot.githubRepoUrl = '';
+    } else if (/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/i.test(trimmed)) {
+      bot.githubRepoUrl = trimmed.slice(0, 200);
+    }
+  }
+  if (typeof req.body?.githubBranch === 'string' && /^[A-Za-z0-9_./-]{1,80}$/.test(req.body.githubBranch.trim())) {
+    bot.githubBranch = req.body.githubBranch.trim();
+  }
   bot.updatedAt = Date.now();
   appendLogInternal(bot.id, 'system', `تم تحديث إعدادات اللوحة بواسطة ${ctx.user.username}.`);
   saveDb();
@@ -1512,10 +1624,21 @@ app.put('/api/bots/:botId/files', requireTrustedOrigin, requireAuth, requireBotW
     res.status(400).json({ error: 'حجم الملف يتجاوز الحد المسموح (65KB).' });
     return;
   }
+  const list = (db.botFiles[bot.id] ??= []);
+  const ownerSub = db.subscriptions[bot.ownerId];
+  const quotaCheck = checkBotStorageQuota({
+    existingFiles: list,
+    incomingPath: filePath,
+    incomingContent: content,
+    maxStorageMb: ownerSub?.maxStorageMb || 100,
+  });
+  if (!quotaCheck.allowed) {
+    res.status(413).json({ error: quotaCheck.error || 'تجاوزت المساحة التخزينية المسموحة.' });
+    return;
+  }
   const id = typeof req.body?.id === 'string' && req.body.id ? sanitizeIdSegment(req.body.id) : sanitizeIdSegment(filePath);
   const language = (req.body?.language as FileLanguage) || detectLanguageFromPath(filePath);
   const now = Date.now();
-  const list = (db.botFiles[bot.id] ??= []);
   const fileDoc: BotFileDoc = {
     id,
     path: filePath,
@@ -2538,7 +2661,16 @@ app.post('/api/admin/subscriptions', requireTrustedOrigin, requireAuth, requireA
     createdAt: existing?.createdAt || now,
     updatedAt: now,
   };
+  appendAuditLog(db, {
+    actorId: req.authCtx!.discordId,
+    actorName: req.authCtx!.user.globalName || req.authCtx!.user.username,
+    action: 'activate_subscription',
+    targetType: 'subscription',
+    targetId: discordId,
+    summaryAr: `تفعيل/تمديد باقة ${spec.nameAr} لمدة ${days} يوم للمستخدم ${discordId}`,
+  });
   saveDb();
+  void assignDiscordCustomerRole(discordId);
   res.json({ subscription: db.subscriptions[discordId] });
 });
 
@@ -2551,7 +2683,16 @@ app.post('/api/admin/subscriptions/:discordId/cancel', requireTrustedOrigin, req
   }
   existing.status = 'suspended';
   existing.updatedAt = Date.now();
+  appendAuditLog(db, {
+    actorId: req.authCtx!.discordId,
+    actorName: req.authCtx!.user.globalName || req.authCtx!.user.username,
+    action: 'cancel_subscription',
+    targetType: 'subscription',
+    targetId: discordId,
+    summaryAr: `إلغاء وإيقاف اشتراك المستخدم ${discordId}`,
+  });
   void stopAllBotsForUser(discordId, `[ADMIN] تم إيقاف البوت بسبب إلغاء الاشتراك من الإدارة (${req.authCtx!.user.username}).`);
+  void removeDiscordCustomerRole(discordId);
   saveDb();
   res.json({ subscription: existing });
 });
@@ -2597,6 +2738,15 @@ app.post('/api/admin/bans', requireTrustedOrigin, requireAuth, requireAdmin, (re
     db.subscriptions[discordId].updatedAt = Date.now();
   }
   void stopAllBotsForUser(discordId, `[BANNED] تم إيقاف البوت قسرياً بسبب حظر الحساب والجهاز (${ban.reason}).`);
+  void removeDiscordCustomerRole(discordId);
+  appendAuditLog(db, {
+    actorId: req.authCtx!.discordId,
+    actorName: req.authCtx!.user.globalName || req.authCtx!.user.username,
+    action: 'ban_user',
+    targetType: 'ban',
+    targetId: discordId,
+    summaryAr: `حظر المستخدم والجهاز (${discordId}) — السبب: ${ban.reason}`,
+  });
   revokeUserSessions(discordId);
   saveDb();
   res.status(201).json({
@@ -2615,6 +2765,14 @@ app.post('/api/admin/bans', requireTrustedOrigin, requireAuth, requireAdmin, (re
 app.delete('/api/admin/bans/:discordId', requireTrustedOrigin, requireAuth, requireAdmin, (req: AuthedRequest, res) => {
   const discordId = req.params.discordId.trim();
   db.bans = db.bans.filter((b) => b.discordId !== discordId);
+  appendAuditLog(db, {
+    actorId: req.authCtx!.discordId,
+    actorName: req.authCtx!.user.globalName || req.authCtx!.user.username,
+    action: 'unban_user',
+    targetType: 'ban',
+    targetId: discordId,
+    summaryAr: `فك حظر المستخدم والجهاز (${discordId})`,
+  });
   saveDb();
   res.json({ ok: true });
 });
@@ -3057,13 +3215,43 @@ async function fulfillPaidInvoice(invoice: BillingInvoiceDoc): Promise<Subscript
     return db.subscriptions[invoice.userId];
   }
   const now = Date.now();
+  // #4 Wallet top-up invoice
+  if (invoice.type === 'wallet_topup') {
+    const sarRate = Number(process.env['USD_TO_SAR_RATE'] || '3.75') || 3.75;
+    const creditSar = invoice.currency === 'SAR' ? invoice.displayAmount : Math.round(invoice.displayAmount * sarRate * 100) / 100;
+    if (invoice.status !== 'paid') {
+      invoice.status = 'paid';
+      invoice.paidAtMs = now;
+      adjustUserWallet({
+        userId: invoice.userId,
+        amountSar: creditSar,
+        type: 'topup',
+        noteAr: `شحن رصيد المحفظة (طلب ${invoice.orderNumber})`,
+        referenceOrderNumber: invoice.orderNumber,
+      });
+      saveDb();
+    }
+    return db.subscriptions[invoice.userId] || ({
+      userId: invoice.userId,
+      userEmail: '',
+      displayName: invoice.userDisplayName,
+      planId: 'starter',
+      status: 'expired',
+      maxBots: 0,
+      maxRamMb: 0,
+      maxStorageMb: 0,
+      activatedByCode: `TOPUP:${invoice.orderNumber}`,
+      startsAt: now,
+      expiresAt: now,
+    } as SubscriptionDoc);
+  }
+
   const plan = db.plans[invoice.planId] || PLAN_CATALOG.starter;
   const existing = db.subscriptions[invoice.userId];
   const currentExpiresMs = existing ? getTimestampMillis(existing.expiresAt) || 0 : 0;
 
   let newExpiresMs: number;
   if (invoice.type === 'upgrade' && existing && currentExpiresMs > now) {
-    // Keep existing remaining expiry date when upgrading for the price difference
     newExpiresMs = currentExpiresMs;
   } else {
     const baseMs = currentExpiresMs > now ? currentExpiresMs : now;
@@ -3096,7 +3284,33 @@ async function fulfillPaidInvoice(invoice: BillingInvoiceDoc): Promise<Subscript
   invoice.status = 'paid';
   invoice.paidAtMs = now;
   invoice.targetExpiresAtMs = newExpiresMs;
+
+  // #3 Reward referrer wallet once per paid order
+  const buyerRef = ensureReferralAccount(invoice.userId);
+  if (buyerRef.referredBy && buyerRef.referredBy !== invoice.userId) {
+    const inviterRef = ensureReferralAccount(buyerRef.referredBy);
+    if (!inviterRef.rewardedOrders.includes(invoice.orderNumber)) {
+      const rewardPct = getReferralRewardPercent();
+      const sarRate = Number(process.env['USD_TO_SAR_RATE'] || '3.75') || 3.75;
+      const orderSar = invoice.currency === 'SAR' ? invoice.displayAmount : invoice.displayAmount * sarRate;
+      const rewardSar = Math.round(orderSar * (rewardPct / 100) * 100) / 100;
+      if (rewardSar >= 0.5) {
+        inviterRef.rewardedOrders.push(invoice.orderNumber);
+        inviterRef.earnedSar = Math.round((inviterRef.earnedSar + rewardSar) * 100) / 100;
+        adjustUserWallet({
+          userId: buyerRef.referredBy,
+          amountSar: rewardSar,
+          type: 'referral_reward',
+          noteAr: `عمولة إحالة (${rewardPct}%) من طلب ${invoice.orderNumber}`,
+          referenceOrderNumber: invoice.orderNumber,
+        });
+      }
+    }
+  }
   saveDb();
+
+  // #7 Auto-assign Discord customer role
+  void assignDiscordCustomerRole(invoice.userId);
 
   const dmRes = await sendSubscriptionActivatedDm({
     invoice,
@@ -3146,6 +3360,10 @@ app.get('/api/billing/me', requireAuth, (req: AuthedRequest, res) => {
     .sort((a, b) => b.createdAtMs - a.createdAtMs)
     .slice(0, 40)
     .map((inv) => ({ ...inv, invoiceUrl: getInvoiceAbsoluteUrl(inv.id) }));
+  const ref = ensureReferralAccount(ctx.discordId);
+  const walletTransactions = (db.walletTransactions || [])
+    .filter((t) => t.userId === ctx.discordId)
+    .slice(0, 30);
 
   const payload: BillingStatusResponse = {
     gatewayConfigured: Boolean(getConfiguredPaymentProvider()),
@@ -3156,6 +3374,16 @@ app.get('/api/billing/me', requireAuth, (req: AuthedRequest, res) => {
     remainingDays: getRemainingDays(sub),
     upgradeOptions: buildUpgradeOptions(sub),
     invoices,
+    walletBalanceSar: Number(db.wallets?.[ctx.discordId] || 0),
+    walletTransactions,
+    referralCode: ref.code,
+    referralStats: {
+      code: ref.code,
+      referredCount: ref.referredCount,
+      earnedSar: ref.earnedSar,
+      rewardPercent: getReferralRewardPercent(),
+      inviteLink: `${getAppUrl()}/?ref=${encodeURIComponent(ref.code)}`,
+    },
   };
   res.json(payload);
 });
@@ -3305,17 +3533,23 @@ app.get('/api/payments/verify', async (req, res) => {
   res.redirect(`${getAppUrl()}/?billing=pending&order=${encodeURIComponent(invoice.orderNumber)}`);
 });
 
-// Payment provider webhook (strictly authenticated with webhook secret / Stripe HMAC)
+// Payment provider webhook / per-invoice callback (strictly authenticated + re-verified with provider API)
 app.post('/api/payments/webhook', async (req: Request & { rawBody?: Buffer }, res) => {
   const webhookSecret = process.env['PAYMENT_WEBHOOK_SECRET']?.trim();
   const provider = getConfiguredPaymentProvider();
-  if (!webhookSecret) {
-    res.status(503).json({ error: 'PAYMENT_WEBHOOK_SECRET not configured.' });
-    return;
-  }
+  const queryInvoiceId = typeof req.query.invoice === 'string' ? req.query.invoice : '';
+  const queryToken = typeof req.query.t === 'string' ? req.query.t : undefined;
+  const hasValidSignedCallback =
+    Boolean(queryInvoiceId) && verifyInvoiceAccessToken(queryInvoiceId, queryToken);
 
   let invoiceId = '';
-  if (provider === 'stripe' || req.headers['stripe-signature']) {
+  if (hasValidSignedCallback) {
+    invoiceId = queryInvoiceId;
+  } else if (provider === 'stripe' || req.headers['stripe-signature']) {
+    if (!webhookSecret) {
+      res.status(503).json({ error: 'PAYMENT_WEBHOOK_SECRET not configured.' });
+      return;
+    }
     const sig = typeof req.headers['stripe-signature'] === 'string' ? req.headers['stripe-signature'] : undefined;
     if (!req.rawBody || !verifyStripeWebhookSignature(req.rawBody, sig, webhookSecret)) {
       res.status(401).json({ error: 'Invalid webhook signature.' });
@@ -3323,6 +3557,10 @@ app.post('/api/payments/webhook', async (req: Request & { rawBody?: Buffer }, re
     }
     invoiceId = String(req.body?.data?.object?.metadata?.invoice_id || req.body?.data?.object?.client_reference_id || '');
   } else {
+    if (!webhookSecret) {
+      res.status(503).json({ error: 'PAYMENT_WEBHOOK_SECRET not configured.' });
+      return;
+    }
     const incomingSecret =
       typeof req.body?.secret_token === 'string'
         ? req.body.secret_token
@@ -3336,7 +3574,13 @@ app.post('/api/payments/webhook', async (req: Request & { rawBody?: Buffer }, re
     invoiceId = String(req.body?.data?.metadata?.invoice_id || req.body?.metadata?.invoice_id || '');
   }
 
-  const invoice = (db.invoices || {})[invoiceId];
+  let invoice = (db.invoices || {})[invoiceId];
+  if (!invoice) {
+    const providerPayId = String(req.body?.data?.id || req.body?.id || req.body?.paylink_id || '');
+    if (providerPayId) {
+      invoice = Object.values(db.invoices || {}).find((inv) => inv.providerPaymentId === providerPayId) as BillingInvoiceDoc;
+    }
+  }
   if (!invoice) {
     res.json({ received: true });
     return;
@@ -3370,6 +3614,15 @@ app.post('/api/admin/invoices/:invoiceId/mark-paid', requireTrustedOrigin, requi
   }
   invoice.provider = invoice.provider || 'manual';
   const sub = await fulfillPaidInvoice(invoice);
+  appendAuditLog(db, {
+    actorId: req.authCtx!.discordId,
+    actorName: req.authCtx!.user.globalName || req.authCtx!.user.username || req.authCtx!.discordId,
+    action: 'invoice.mark_paid',
+    targetType: 'invoice',
+    targetId: invoice.id,
+    summaryAr: `تأكيد سداد الفاتورة ${invoice.orderNumber} يدوياً (${invoice.displayAmount.toFixed(2)} ${invoice.currency === 'SAR' ? 'ر.س' : '$'})`,
+  });
+  saveDb();
   res.json({
     ok: true,
     invoice: { ...invoice, invoiceUrl: getInvoiceAbsoluteUrl(invoice.id) },
@@ -3377,7 +3630,154 @@ app.post('/api/admin/invoices/:invoiceId/mark-paid', requireTrustedOrigin, requi
   });
 });
 
-// Automated 3-day expiry reminder DM + auto-stop bots when subscription expires
+// Admin: generate (or reuse) a renewal payment link and DM it to the customer via Discord bot
+app.post(
+  '/api/admin/subscriptions/:discordId/request-payment',
+  requireTrustedOrigin,
+  requireAuth,
+  requireAdmin,
+  async (req: AuthedRequest, res) => {
+    const discordId = String(req.params.discordId || '').trim();
+    if (!isValidDiscordSnowflake(discordId)) {
+      res.status(400).json({ error: 'آيدي ديسكورد غير صالح.' });
+      return;
+    }
+    const sub = db.subscriptions[discordId];
+    if (!sub) {
+      res.status(404).json({ error: 'لا يوجد اشتراك مسجل لهذا المستخدم لطلب سداده.' });
+      return;
+    }
+    const plan = db.plans[sub.planId] || PLAN_CATALOG.starter;
+    const remainingDays = getRemainingDays(sub);
+
+    let renewalInv = Object.values(db.invoices || {})
+      .filter((i) => i.userId === discordId && i.planId === sub.planId && i.type === 'renew' && i.status === 'pending')
+      .sort((a, b) => b.createdAtMs - a.createdAtMs)[0];
+
+    if (!renewalInv) {
+      renewalInv = createBillingInvoiceRecord({
+        userId: discordId,
+        planId: sub.planId,
+        billingCycle: 'monthly',
+        type: 'renew',
+        usdAmount: getCyclePrice(plan, 'monthly'),
+        durationDays: 30,
+      });
+    }
+
+    if (!renewalInv.checkoutUrl && getConfiguredPaymentProvider()) {
+      try {
+        const checkout = await createProviderCheckout({
+          invoice: renewalInv,
+          description: `Q1 Host - تجديد باقة ${plan.nameAr} (${renewalInv.orderNumber})`,
+          appUrl: getAppUrl(),
+        });
+        if (checkout) {
+          renewalInv.provider = checkout.provider;
+          renewalInv.providerPaymentId = checkout.providerPaymentId;
+          renewalInv.checkoutUrl = checkout.checkoutUrl;
+        }
+      } catch (err) {
+        console.error('Admin payment request link generation error:', err);
+      }
+    }
+    saveDb();
+
+    const invoiceUrl = getInvoiceAbsoluteUrl(renewalInv.id);
+    const dmRes = await sendManualPaymentRequestDm({
+      discordUserId: discordId,
+      planNameAr: plan.nameAr,
+      remainingDays,
+      invoice: renewalInv,
+      paymentOrInvoiceUrl: renewalInv.checkoutUrl || invoiceUrl,
+      invoiceAbsoluteUrl: invoiceUrl,
+    });
+    if (dmRes.sent) {
+      renewalInv.dmSentAtMs = Date.now();
+    }
+    appendAuditLog(db, {
+      actorId: req.authCtx!.discordId,
+      actorName: req.authCtx!.user.globalName || req.authCtx!.user.username || req.authCtx!.discordId,
+      action: 'subscription.request_payment_dm',
+      targetType: 'subscription',
+      targetId: discordId,
+      summaryAr: `طلب سداد للعميل ${discordId} عبر فاتورة ${renewalInv.orderNumber} (${dmRes.sent ? 'تم إرسال DM' : 'تعذر إرسال DM'})`,
+    });
+    saveDb();
+
+    res.json({
+      ok: true,
+      dmSent: dmRes.sent,
+      dmReason: dmRes.reason,
+      invoice: { ...renewalInv, invoiceUrl },
+      checkoutUrl: renewalInv.checkoutUrl || null,
+      invoiceUrl,
+    });
+  },
+);
+
+app.post(
+  '/api/admin/invoices/:invoiceId/send-reminder',
+  requireTrustedOrigin,
+  requireAuth,
+  requireAdmin,
+  async (req: AuthedRequest, res) => {
+    const invoice = (db.invoices || {})[req.params.invoiceId];
+    if (!invoice) {
+      res.status(404).json({ error: 'الفاتورة غير موجودة.' });
+      return;
+    }
+    if (invoice.status === 'paid') {
+      res.status(400).json({ error: 'هذه الفاتورة مدفوعة بالفعل.' });
+      return;
+    }
+    const plan = db.plans[invoice.planId] || PLAN_CATALOG.starter;
+    const sub = db.subscriptions[invoice.userId] || null;
+    const remainingDays = sub ? getRemainingDays(sub) : 0;
+
+    if (!invoice.checkoutUrl && getConfiguredPaymentProvider()) {
+      try {
+        const checkout = await createProviderCheckout({
+          invoice,
+          description: `Q1 Host - ${invoice.type === 'upgrade' ? 'ترقية' : 'تجديد'} باقة ${plan.nameAr} (${invoice.orderNumber})`,
+          appUrl: getAppUrl(),
+        });
+        if (checkout) {
+          invoice.provider = checkout.provider;
+          invoice.providerPaymentId = checkout.providerPaymentId;
+          invoice.checkoutUrl = checkout.checkoutUrl;
+          saveDb();
+        }
+      } catch (err) {
+        console.error('Invoice reminder checkout error:', err);
+      }
+    }
+
+    const invoiceUrl = getInvoiceAbsoluteUrl(invoice.id);
+    const dmRes = await sendManualPaymentRequestDm({
+      discordUserId: invoice.userId,
+      planNameAr: plan.nameAr,
+      remainingDays,
+      invoice,
+      paymentOrInvoiceUrl: invoice.checkoutUrl || invoiceUrl,
+      invoiceAbsoluteUrl: invoiceUrl,
+    });
+    if (dmRes.sent) {
+      invoice.dmSentAtMs = Date.now();
+      saveDb();
+    }
+
+    res.json({
+      ok: true,
+      dmSent: dmRes.sent,
+      dmReason: dmRes.reason,
+      checkoutUrl: invoice.checkoutUrl || null,
+      invoiceUrl,
+    });
+  },
+);
+
+// Automated 3-day expiry reminder DM + auto-stop bots when subscription expires + Zero pending polling
 let billingSweepRunning = false;
 async function runSubscriptionBillingSweep() {
   if (billingSweepRunning) return;
@@ -3385,7 +3785,27 @@ async function runSubscriptionBillingSweep() {
   try {
     const now = Date.now();
     const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
+    const twoDaysMs = 48 * 60 * 60 * 1000;
     let changed = false;
+
+    // 0) Poll recent pending gateway invoices (e.g. Zero paylinks) so payments activate even without webhook
+    const pendingToPoll = Object.values(db.invoices || {}).filter(
+      (inv) =>
+        inv.status === 'pending' &&
+        Boolean(inv.providerPaymentId) &&
+        inv.provider !== 'manual' &&
+        now - inv.createdAtMs <= twoDaysMs,
+    );
+    for (const inv of pendingToPoll.slice(0, 20)) {
+      try {
+        const paid = await verifyProviderInvoicePaid(inv);
+        if (paid) {
+          await fulfillPaidInvoice(inv);
+        }
+      } catch {
+        // Retry on next sweep
+      }
+    }
 
     for (const [userId, sub] of Object.entries(db.subscriptions)) {
       if (isOwnerDiscordId(userId)) continue;
@@ -3399,6 +3819,7 @@ async function runSubscriptionBillingSweep() {
         sub.status = 'expired';
         sub.updatedAt = now;
         changed = true;
+        void removeDiscordCustomerRole(userId);
         await stopAllBotsForUser(
           userId,
           `[EXPIRED] تم إيقاف البوت تلقائياً بسبب انتهاء مدة الاشتراك (${plan.nameAr}). يرجى السداد لإعادة التشغيل.`,
@@ -3491,6 +3912,663 @@ async function runSubscriptionBillingSweep() {
   }
 }
 
+// ================= PLATFORM FEATURES: WALLET, REFERRALS, BACKUPS, METRICS, GITHUB, INVITES, TICKETS, STATUS, AUDIT =================
+
+// #21 Public Server Status Page (zero sensitive data exposed)
+app.get('/api/public/status', (_req, res) => {
+  const allBots = Object.values(db.bots);
+  const onlineBots = allBots.filter((b) => b.status === 'online').length;
+  const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+  const usedMemMb = Math.round((os.totalmem() - os.freemem()) / (1024 * 1024));
+  const ramPct = totalMemMb > 0 ? usedMemMb / totalMemMb : 0;
+  res.json({
+    status: ramPct > 0.92 ? 'degraded' : 'operational',
+    uptimeSeconds: Math.round(process.uptime()),
+    serverRamUsedMb: usedMemMb,
+    serverRamTotalMb: totalMemMb,
+    totalBots: allBots.length,
+    onlineBots,
+    totalUsers: Object.keys(db.users).length,
+    services: [
+      { id: 'panel', nameAr: 'لوحة التحكم والموقع', state: 'operational' },
+      { id: 'runner', nameAr: 'محرك تشغيل البوتات', state: ramPct > 0.92 ? 'degraded' : 'operational' },
+      { id: 'billing', nameAr: 'بوابة الدفع والمتجر', state: getConfiguredPaymentProvider() ? 'operational' : 'degraded' },
+      { id: 'discord', nameAr: 'إشعارات ورتب ديسكورد', state: isDiscordDmConfigured() ? 'operational' : 'degraded' },
+    ],
+    checkedAtMs: Date.now(),
+  });
+});
+
+// #3 Referral attribution capture
+app.post('/api/referrals/capture', requireTrustedOrigin, requireAuth, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const rawCode = String(req.body?.code || '').trim().toUpperCase();
+  if (!/^Q1-[A-F0-9]{6}$/.test(rawCode)) {
+    res.json({ captured: false });
+    return;
+  }
+  const ownRef = ensureReferralAccount(ctx.discordId);
+  if (ownRef.referredBy || ownRef.code === rawCode) {
+    res.json({ captured: false });
+    return;
+  }
+  const inviterEntry = Object.entries(db.referrals || {}).find(([, r]) => r.code === rawCode);
+  if (!inviterEntry || inviterEntry[0] === ctx.discordId) {
+    res.json({ captured: false });
+    return;
+  }
+  ownRef.referredBy = inviterEntry[0];
+  inviterEntry[1].referredCount += 1;
+  saveDb();
+  res.json({ captured: true });
+});
+
+// #4 Wallet top-up checkout via configured payment gateway
+app.post('/api/wallet/topup', requireTrustedOrigin, requireAuth, async (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const amountSar = Math.round(Number(req.body?.amountSar || 0) * 100) / 100;
+  if (!Number.isFinite(amountSar) || amountSar < 5 || amountSar > 5000) {
+    res.status(400).json({ error: 'مبلغ الشحن يجب أن يكون بين 5 و 5000 ر.س.' });
+    return;
+  }
+  const sarRate = Number(process.env['USD_TO_SAR_RATE'] || '3.75') || 3.75;
+  const currency = getPaymentCurrency();
+  const usdEquivalent = amountSar / sarRate;
+  const id = crypto.randomUUID();
+  const provider = getConfiguredPaymentProvider();
+  const invoice: BillingInvoiceDoc = {
+    id,
+    orderNumber: generateOrderNumber(),
+    userId: ctx.discordId,
+    userDisplayName: ctx.user.globalName || ctx.user.username,
+    userUsername: ctx.user.username,
+    planId: 'starter',
+    billingCycle: 'monthly',
+    durationDays: 0,
+    type: 'wallet_topup',
+    currency,
+    amountCents: Math.round((currency === 'SAR' ? amountSar : usdEquivalent) * 100),
+    displayAmount: currency === 'SAR' ? amountSar : Math.round(usdEquivalent * 100) / 100,
+    creditApplied: 0,
+    status: 'pending',
+    provider: provider || 'manual',
+    invoiceUrl: `/api/invoices/${id}`,
+    createdAtMs: Date.now(),
+  };
+  if (!db.invoices) db.invoices = {};
+  db.invoices[id] = invoice;
+  try {
+    const checkout = await createProviderCheckout({
+      invoice,
+      description: `Q1 Host - شحن رصيد المحفظة (${amountSar.toFixed(2)} ر.س) - ${invoice.orderNumber}`,
+      appUrl: getAppUrl(),
+    });
+    if (checkout) {
+      invoice.provider = checkout.provider;
+      invoice.providerPaymentId = checkout.providerPaymentId;
+      invoice.checkoutUrl = checkout.checkoutUrl;
+    }
+    saveDb();
+    res.status(201).json({
+      invoice: { ...invoice, invoiceUrl: getInvoiceAbsoluteUrl(invoice.id) },
+      checkoutUrl: invoice.checkoutUrl || null,
+      invoiceUrl: getInvoiceAbsoluteUrl(invoice.id),
+      gatewayConfigured: Boolean(checkout),
+    });
+  } catch (err) {
+    invoice.status = 'failed';
+    saveDb();
+    res.status(502).json({ error: err instanceof Error ? err.message : 'تعذر إنشاء رابط شحن المحفظة.' });
+  }
+});
+
+// #4 Pay for plan / renewal / upgrade directly from wallet balance (server-authoritative)
+app.post('/api/billing/pay-with-wallet', requireTrustedOrigin, requireAuth, async (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const rawPlanId = String(req.body?.planId || 'starter') as PlanId;
+  if (!['starter', 'pro', 'enterprise'].includes(rawPlanId)) {
+    res.status(400).json({ error: 'الباقة المختارة غير صالحة.' });
+    return;
+  }
+  const billingCycle: BillingCycle = ['monthly', 'quarterly', 'yearly'].includes(req.body?.billingCycle)
+    ? req.body.billingCycle
+    : 'monthly';
+  const reqType: 'new' | 'renew' | 'upgrade' =
+    req.body?.type === 'renew' || req.body?.type === 'upgrade' ? req.body.type : 'new';
+  const targetPlan = db.plans[rawPlanId] || PLAN_CATALOG.starter;
+  const currentSub = db.subscriptions[ctx.discordId] || null;
+  const sarRate = Number(process.env['USD_TO_SAR_RATE'] || '3.75') || 3.75;
+
+  let usdAmount = getCyclePrice(targetPlan, billingCycle);
+  let durationDays = billingCycle === 'yearly' ? 365 : billingCycle === 'quarterly' ? 90 : 30;
+  let finalType: 'new' | 'renew' | 'upgrade' = reqType;
+  let previousPlanId: PlanId | undefined;
+  let creditUsd = 0;
+
+  if (reqType === 'upgrade' && currentSub && isSubscriptionActive(currentSub)) {
+    if (getPlanTierRank(rawPlanId) <= getPlanTierRank(currentSub.planId)) {
+      res.status(400).json({ error: 'اختر باقة أعلى للترقية.' });
+      return;
+    }
+    const diff = calculateUpgradeDiff(currentSub, db.plans[currentSub.planId] || PLAN_CATALOG.starter, targetPlan);
+    usdAmount = diff.payAmount;
+    creditUsd = diff.creditApplied;
+    durationDays = diff.remainingDays;
+    previousPlanId = currentSub.planId;
+  } else if (reqType === 'renew' && currentSub) {
+    finalType = 'renew';
+  }
+
+  const priceSar = Math.round(usdAmount * sarRate * 100) / 100;
+  const balance = Number(db.wallets?.[ctx.discordId] || 0);
+  if (balance + 0.001 < priceSar) {
+    res.status(402).json({
+      error: `رصيد المحفظة غير كافٍ (${balance.toFixed(2)} ر.س). المطلوب ${priceSar.toFixed(2)} ر.س.`,
+    });
+    return;
+  }
+
+  const invoice = createBillingInvoiceRecord({
+    userId: ctx.discordId,
+    planId: rawPlanId,
+    previousPlanId,
+    billingCycle,
+    type: finalType,
+    usdAmount,
+    creditUsd,
+    durationDays,
+  });
+  invoice.provider = 'manual';
+  adjustUserWallet({
+    userId: ctx.discordId,
+    amountSar: -priceSar,
+    type: 'purchase',
+    noteAr: `سداد ${finalType === 'upgrade' ? 'ترقية' : finalType === 'renew' ? 'تجديد' : 'اشتراك'} باقة ${targetPlan.nameAr}`,
+    referenceOrderNumber: invoice.orderNumber,
+  });
+  const sub = await fulfillPaidInvoice(invoice);
+  res.json({
+    ok: true,
+    subscription: sub,
+    walletBalanceSar: Number(db.wallets?.[ctx.discordId] || 0),
+    invoice: { ...invoice, invoiceUrl: getInvoiceAbsoluteUrl(invoice.id) },
+  });
+});
+
+// #9 Per-bot backups list / create / restore
+app.get('/api/bots/:botId/backups', requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms) {
+    res.status(403).json({ error: 'غير مصرح.' });
+    return;
+  }
+  res.json({ backups: (db.botBackups || {})[bot.id] || [] });
+});
+
+app.post('/api/bots/:botId/backups', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms || !perms.canEditFiles) {
+    res.status(403).json({ error: 'لا تملك صلاحية إنشاء نسخة احتياطية.' });
+    return;
+  }
+  const label = typeof req.body?.label === 'string' && req.body.label.trim()
+    ? req.body.label.trim().slice(0, 80)
+    : `نسخة يدوية — ${new Date().toLocaleDateString('ar-SA')}`;
+  const doc = saveBotBackupSnapshot({
+    db,
+    botId: bot.id,
+    files: db.botFiles[bot.id] || [],
+    label,
+    reason: 'manual',
+    createdBy: ctx.user.globalName || ctx.user.username,
+  });
+  bot.lastBackupAtMs = doc.createdAtMs;
+  appendLogInternal(bot.id, 'system', `[BACKUP] تم إنشاء نسخة احتياطية (${doc.fileCount} ملف).`);
+  saveDb();
+  res.status(201).json({ backup: doc, backups: (db.botBackups || {})[bot.id] || [] });
+});
+
+app.post('/api/bots/:botId/backups/:backupId/restore', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms || !perms.canEditFiles) {
+    res.status(403).json({ error: 'لا تملك صلاحية استعادة النسخ الاحتياطية.' });
+    return;
+  }
+  const restored = readBotBackupSnapshot(bot.id, req.params.backupId);
+  if (!restored) {
+    res.status(404).json({ error: 'النسخة الاحتياطية غير موجودة.' });
+    return;
+  }
+  saveBotBackupSnapshot({
+    db,
+    botId: bot.id,
+    files: db.botFiles[bot.id] || [],
+    label: 'نسخة تلقائية قبل الاستعادة',
+    reason: 'pre_restore',
+    createdBy: ctx.user.globalName || ctx.user.username,
+  });
+  db.botFiles[bot.id] = restored;
+  appendLogInternal(bot.id, 'system', `[RESTORE] تمت استعادة النسخة الاحتياطية (${restored.length} ملف) بواسطة ${ctx.user.username}.`);
+  saveDb();
+  res.json({ ok: true, files: restored });
+});
+
+// #11 Real process RAM/CPU metrics history
+app.get('/api/bots/:botId/metrics', requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  if (!resolveBotPermissions(ctx, bot)) {
+    res.status(403).json({ error: 'غير مصرح.' });
+    return;
+  }
+  const procInfo = getBotProcessInfo(bot.id);
+  const currentRam = procInfo.running ? sampleProcessRamMb(procInfo.pid) : 0;
+  const list = botMetricHistory.get(bot.id) || [];
+  if (list.length === 0) {
+    list.push({ ts: Date.now(), ramMb: currentRam, cpuPct: 0, online: procInfo.running });
+    botMetricHistory.set(bot.id, list);
+  }
+  res.json({ currentRamMb: currentRam, online: procInfo.running, points: list });
+});
+
+// #13 Safe GitHub repository pull (zipball fetch, zero shell injection)
+app.post('/api/bots/:botId/github-pull', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, async (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms || !perms.canEditFiles || !perms.canEditSettings) {
+    res.status(403).json({ error: 'يلزم صلاحية تعديل الملفات والإعدادات لسحب تحديثات GitHub.' });
+    return;
+  }
+  const repoUrl = typeof req.body?.repoUrl === 'string' && req.body.repoUrl.trim()
+    ? req.body.repoUrl.trim()
+    : bot.githubRepoUrl || '';
+  const branch = typeof req.body?.branch === 'string' && req.body.branch.trim()
+    ? req.body.branch.trim()
+    : bot.githubBranch || 'main';
+  const ownerSub = db.subscriptions[bot.ownerId];
+  try {
+    const pulled = await pullGithubRepoFiles({
+      repoUrl,
+      branch,
+      maxStorageMb: ownerSub?.maxStorageMb || 100,
+    });
+    saveBotBackupSnapshot({
+      db,
+      botId: bot.id,
+      files: db.botFiles[bot.id] || [],
+      label: 'نسخة تلقائية قبل سحب GitHub',
+      reason: 'pre_github',
+      createdBy: ctx.user.globalName || ctx.user.username,
+    });
+    db.botFiles[bot.id] = pulled.files;
+    bot.githubRepoUrl = pulled.repo;
+    bot.githubBranch = pulled.branch;
+    bot.lastGithubSyncAtMs = Date.now();
+    appendLogInternal(bot.id, 'system', `[GITHUB] تم سحب ${pulled.files.length} ملف من ${pulled.repo} (${pulled.branch}).`);
+    saveDb();
+    res.json({ ok: true, fileCount: pulled.files.length, files: pulled.files, bot });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر سحب الملفات من GitHub.' });
+  }
+});
+
+// #18 Expiring developer invite links
+app.get('/api/bots/:botId/collaborator-invites', requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot || !isBotOwnerOrAdmin(ctx, bot)) {
+    res.status(403).json({ error: 'فقط مالك البوت أو الإدارة.' });
+    return;
+  }
+  const invites = Object.values(db.collaboratorInvites || {})
+    .filter((i) => i.botId === bot.id && !i.usedBy && i.expiresAtMs > Date.now())
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+  res.json({ invites });
+});
+
+app.post('/api/bots/:botId/collaborator-invites', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot || !isBotOwnerOrAdmin(ctx, bot)) {
+    res.status(403).json({ error: 'فقط مالك البوت أو الإدارة يمكنهم إنشاء رابط دعوة.' });
+    return;
+  }
+  const token = generateInviteToken();
+  const label = typeof req.body?.label === 'string' ? req.body.label.trim().slice(0, 60) : 'مطور مدعو';
+  const hours = Math.min(168, Math.max(1, Number(req.body?.expiresHours) || 24));
+  const permissions = sanitizePermissions(req.body?.permissions);
+  const invite = {
+    token,
+    botId: bot.id,
+    botName: bot.name,
+    createdBy: ctx.discordId,
+    label,
+    permissions,
+    expiresAtMs: Date.now() + hours * 3600 * 1000,
+    createdAtMs: Date.now(),
+  };
+  if (!db.collaboratorInvites) db.collaboratorInvites = {};
+  db.collaboratorInvites[token] = invite;
+  saveDb();
+  res.status(201).json({
+    invite,
+    inviteUrl: `${getAppUrl()}/?invite=${encodeURIComponent(token)}`,
+  });
+});
+
+app.delete('/api/bots/:botId/collaborator-invites/:token', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot || !isBotOwnerOrAdmin(ctx, bot)) {
+    res.status(403).json({ error: 'غير مصرح.' });
+    return;
+  }
+  const inv = (db.collaboratorInvites || {})[req.params.token];
+  if (inv && inv.botId === bot.id) {
+    delete db.collaboratorInvites![req.params.token];
+    saveDb();
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/collaborator-invites/accept', requireTrustedOrigin, requireAuth, requireNotBanned, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const token = String(req.body?.token || '').trim();
+  const inv = (db.collaboratorInvites || {})[token];
+  if (!inv || inv.usedBy || inv.expiresAtMs <= Date.now()) {
+    res.status(404).json({ error: 'رابط الدعوة غير صالح أو منتهي الصلاحية.' });
+    return;
+  }
+  const bot = db.bots[inv.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت المرتبط بالدعوة لم يعد موجوداً.' });
+    return;
+  }
+  if (bot.ownerId !== ctx.discordId) {
+    const list = (bot.collaborators ??= []);
+    if (!list.some((c) => c.discordId === ctx.discordId)) {
+      list.push({
+        discordId: ctx.discordId,
+        label: inv.label,
+        addedBy: inv.createdBy,
+        addedAtMs: Date.now(),
+        permissions: inv.permissions,
+      });
+    }
+  }
+  inv.usedBy = ctx.discordId;
+  inv.usedAtMs = Date.now();
+  appendLogInternal(bot.id, 'system', `[COLLAB] انضم المطور ${ctx.user.username} عبر رابط دعوة مؤقت.`);
+  saveDb();
+  res.json({ ok: true, botId: bot.id, botName: bot.name });
+});
+
+// #25 AI Discord command generator
+app.post('/api/bots/:botId/ai-generate-command', requireTrustedOrigin, requireAuth, requireBotWorkspaceAccess, async (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const bot = db.bots[req.params.botId];
+  if (!bot) {
+    res.status(404).json({ error: 'البوت غير موجود.' });
+    return;
+  }
+  const perms = resolveBotPermissions(ctx, bot);
+  if (!perms || !perms.canEditFiles) {
+    res.status(403).json({ error: 'لا تملك صلاحية تعديل ملفات هذا البوت.' });
+    return;
+  }
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+  if (description.length < 4 || description.length > 600) {
+    res.status(400).json({ error: 'اكتب وصفاً واضحاً للأمر المطلوب (4 إلى 600 حرف).' });
+    return;
+  }
+  try {
+    const result = await generateDiscordBotCommand({
+      botName: bot.name,
+      runtime: bot.runtime,
+      commandDescription: description,
+      existingFilePaths: (db.botFiles[bot.id] || []).map((f) => f.path),
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'تعذر توليد الأمر بالذكاء الاصطناعي.' });
+  }
+});
+
+// #19 Support Tickets System
+app.get('/api/tickets', requireAuth, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const list = (db.tickets || [])
+    .filter((t) => t.userId === ctx.discordId)
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  res.json({ tickets: list });
+});
+
+app.post('/api/tickets', requireTrustedOrigin, requireAuth, requireNotBanned, async (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const subject = String(req.body?.subject || '').trim().slice(0, 120);
+  const body = String(req.body?.body || '').trim().slice(0, 2000);
+  const category: 'technical' | 'billing' | 'general' =
+    req.body?.category === 'billing' || req.body?.category === 'general' ? req.body.category : 'technical';
+  if (subject.length < 3 || body.length < 5) {
+    res.status(400).json({ error: 'أدخل عنواناً ووصفاً واضحاً للتذكرة.' });
+    return;
+  }
+  const now = Date.now();
+  const ticketNumber = `TKT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const ticket = {
+    id: `tkt_${crypto.randomBytes(6).toString('hex')}`,
+    ticketNumber,
+    userId: ctx.discordId,
+    userDisplayName: ctx.user.globalName || ctx.user.username,
+    subject,
+    category,
+    status: 'open' as const,
+    messages: [
+      {
+        id: `tm_${crypto.randomBytes(5).toString('hex')}`,
+        senderId: ctx.discordId,
+        senderName: ctx.user.globalName || ctx.user.username,
+        isStaff: false,
+        body,
+        createdAtMs: now,
+      },
+    ],
+    createdAtMs: now,
+    updatedAtMs: now,
+  };
+  if (!db.tickets) db.tickets = [];
+  db.tickets.unshift(ticket);
+  saveDb();
+  void notifyTicketsDiscordWebhook({
+    ticketNumber,
+    userDisplayName: ticket.userDisplayName,
+    subject,
+    category,
+    body,
+  });
+  res.status(201).json({ ticket });
+});
+
+app.post('/api/tickets/:ticketId/messages', requireTrustedOrigin, requireAuth, (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const ticket = (db.tickets || []).find((t) => t.id === req.params.ticketId);
+  if (!ticket || (ticket.userId !== ctx.discordId && !ctx.isAdmin)) {
+    res.status(404).json({ error: 'التذكرة غير موجودة.' });
+    return;
+  }
+  const body = String(req.body?.body || '').trim().slice(0, 2000);
+  if (body.length < 2) {
+    res.status(400).json({ error: 'اكتب رسالة صالحة.' });
+    return;
+  }
+  ticket.messages.push({
+    id: `tm_${crypto.randomBytes(5).toString('hex')}`,
+    senderId: ctx.discordId,
+    senderName: ctx.user.globalName || ctx.user.username,
+    isStaff: ctx.isAdmin,
+    body,
+    createdAtMs: Date.now(),
+  });
+  ticket.status = ctx.isAdmin ? 'answered' : 'open';
+  ticket.updatedAtMs = Date.now();
+  saveDb();
+  res.json({ ticket });
+});
+
+app.get('/api/admin/tickets', requireAuth, requireAdmin, (_req, res) => {
+  const list = [...(db.tickets || [])].sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, 150);
+  res.json({ tickets: list });
+});
+
+app.patch('/api/admin/tickets/:ticketId', requireTrustedOrigin, requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const ticket = (db.tickets || []).find((t) => t.id === req.params.ticketId);
+  if (!ticket) {
+    res.status(404).json({ error: 'التذكرة غير موجودة.' });
+    return;
+  }
+  if (['open', 'answered', 'closed'].includes(req.body?.status)) {
+    ticket.status = req.body.status;
+    ticket.updatedAtMs = Date.now();
+    appendAuditLog(db, {
+      actorId: req.authCtx!.discordId,
+      actorName: req.authCtx!.user.globalName || req.authCtx!.user.username,
+      action: 'update_ticket',
+      targetType: 'ticket',
+      targetId: ticket.ticketNumber,
+      summaryAr: `تغيير حالة التذكرة ${ticket.ticketNumber} إلى ${ticket.status}`,
+    });
+    saveDb();
+  }
+  res.json({ ticket });
+});
+
+// #8 Admin Revenue & Sales Reports
+app.get('/api/admin/revenue', requireAuth, requireAdmin, (_req, res) => {
+  const report = buildAdminRevenueReport(Object.values(db.invoices || {}), db.plans);
+  res.json({ report });
+});
+
+// #27 Admin Audit Log
+app.get('/api/admin/audit-logs', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ logs: (db.adminAuditLogs || []).slice(0, 150) });
+});
+
+// #29 Daily Full DB Backups (list, trigger, download with strict filename guard)
+app.get('/api/admin/db-backups', requireAuth, requireAdmin, (_req, res) => {
+  res.json({ backups: listDbBackups() });
+});
+
+app.post('/api/admin/db-backups', requireTrustedOrigin, requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  const result = runDailyDbBackup(db);
+  appendAuditLog(db, {
+    actorId: req.authCtx!.discordId,
+    actorName: req.authCtx!.user.globalName || req.authCtx!.user.username,
+    action: 'create_db_backup',
+    targetType: 'backup',
+    targetId: result.fileName,
+    summaryAr: `إنشاء نسخة احتياطية كاملة لقاعدة البيانات (${result.fileName})`,
+  });
+  saveDb();
+  res.json({ ok: true, backup: result, backups: listDbBackups() });
+});
+
+app.get('/api/admin/db-backups/:fileName', requireAuth, requireAdmin, (req, res) => {
+  const safePath = resolveSafeDbBackupPath(String(req.params.fileName || ''));
+  if (!safePath) {
+    res.status(404).json({ error: 'ملف النسخة الاحتياطية غير موجود.' });
+    return;
+  }
+  res.download(safePath, path.basename(safePath));
+});
+
+// Background maintenance scheduler (#9 daily bot backups, #10 auto-restart schedule, #11 RAM metrics, #29 daily DB backup)
+let lastDbBackupDateKey = '';
+async function runPlatformMaintenanceSweep() {
+  const now = Date.now();
+  const todayKey = new Date(now).toISOString().slice(0, 10);
+
+  if (lastDbBackupDateKey !== todayKey) {
+    try {
+      runDailyDbBackup(db);
+      lastDbBackupDateKey = todayKey;
+    } catch (err) {
+      console.error('Daily DB backup failed:', err);
+    }
+  }
+
+  for (const bot of Object.values(db.bots)) {
+    // #9 Auto daily backup per bot
+    if (now - (bot.lastBackupAtMs || 0) >= 24 * 3600 * 1000 && (db.botFiles[bot.id] || []).length > 0) {
+      try {
+        const bk = saveBotBackupSnapshot({
+          db,
+          botId: bot.id,
+          files: db.botFiles[bot.id] || [],
+          label: `نسخة يومية تلقائية (${todayKey})`,
+          reason: 'daily_auto',
+          createdBy: 'System',
+        });
+        bot.lastBackupAtMs = bk.createdAtMs;
+        saveDb();
+      } catch {
+        // non-fatal
+      }
+    }
+
+    // #10 Scheduled auto-restart
+    if (bot.status === 'online' && shouldRunScheduledRestart(bot.autoRestartSchedule, bot.lastScheduledRestartAtMs, now)) {
+      bot.lastScheduledRestartAtMs = now;
+      appendLogInternal(bot.id, 'system', '[SCHEDULE] جاري إعادة التشغيل المجدول تلقائياً...');
+      saveDb();
+      try {
+        await stopBotProcess(bot.id);
+        await launchRealBot(bot);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function sampleAllRunningBotMetrics() {
+  const now = Date.now();
+  for (const bot of Object.values(db.bots)) {
+    const info = getBotProcessInfo(bot.id);
+    const ramMb = info.running ? sampleProcessRamMb(info.pid) : 0;
+    const list = botMetricHistory.get(bot.id) || [];
+    list.push({ ts: now, ramMb, cpuPct: 0, online: info.running });
+    if (list.length > 40) list.splice(0, list.length - 40);
+    botMetricHistory.set(bot.id, list);
+  }
+}
+
 // JSON error fallback for API routes
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'المسار غير موجود.' });
@@ -3517,6 +4595,9 @@ async function startServer() {
     console.log(`Q1 Host full-stack server listening on http://0.0.0.0:${port}`);
     setTimeout(() => void runSubscriptionBillingSweep(), 15_000);
     setInterval(() => void runSubscriptionBillingSweep(), 10 * 60 * 1000);
+    setTimeout(() => void runPlatformMaintenanceSweep(), 25_000);
+    setInterval(() => void runPlatformMaintenanceSweep(), 5 * 60 * 1000);
+    setInterval(() => sampleAllRunningBotMetrics(), 30_000);
   });
 }
 

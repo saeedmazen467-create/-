@@ -1,21 +1,28 @@
 import type {
+  AdminAuditLogDoc,
   AdminBotGuildsInfo,
   AdminBotInspectResponse,
   AdminOverviewResponse,
+  AdminRevenueReport,
   AiChatMessage,
   AiDiagnosisResponse,
   AuthMeResponse,
+  AutoRestartSchedule,
   BillingCycle,
   BillingInvoiceDoc,
   BillingStatusResponse,
+  BotBackupDoc,
   BotCollaboratorDoc,
   BotCollaboratorPermissions,
   BotEnvVarDoc,
   BotFileDoc,
   BotLogDoc,
+  BotMetricPoint,
   BotRuntime,
   BotStatus,
   BotTemplate,
+  CollaboratorInviteDoc,
+  DbBackupFileInfo,
   DetectedTokenLocation,
   DiscordBotDoc,
   FileLanguage,
@@ -23,9 +30,12 @@ import type {
   PendingBotAction,
   PlanId,
   PlanSpec,
+  PublicServerStatusResponse,
   RequestType,
   SubscriptionDoc,
   SubscriptionRequestDoc,
+  SupportTicketDoc,
+  TicketStatus,
 } from '../types/hosting';
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -525,3 +535,205 @@ export function adminMarkInvoicePaidApi(
     method: 'POST',
   });
 }
+
+export function adminRequestPaymentDmApi(discordId: string): Promise<{
+  ok: boolean;
+  dmSent: boolean;
+  dmReason?: string;
+  invoice: BillingInvoiceDoc;
+  checkoutUrl: string | null;
+  invoiceUrl: string;
+}> {
+  return apiRequest(`/api/admin/subscriptions/${encodeURIComponent(discordId)}/request-payment`, {
+    method: 'POST',
+  });
+}
+
+export function adminSendInvoiceReminderApi(invoiceId: string): Promise<{
+  ok: boolean;
+  dmSent: boolean;
+  dmReason?: string;
+  checkoutUrl: string | null;
+  invoiceUrl: string;
+}> {
+  return apiRequest(`/api/admin/invoices/${encodeURIComponent(invoiceId)}/send-reminder`, {
+    method: 'POST',
+  });
+}
+
+// ---------- Wallet, Referrals, Public Status ----------
+export function fetchPublicServerStatusApi(): Promise<PublicServerStatusResponse> {
+  return apiRequest('/api/public/status');
+}
+
+export function captureReferralCodeApi(code: string): Promise<{ captured: boolean }> {
+  return apiRequest('/api/referrals/capture', {
+    method: 'POST',
+    body: JSON.stringify({ code }),
+  });
+}
+
+export function topupWalletApi(amountSar: number): Promise<{
+  invoice: BillingInvoiceDoc;
+  checkoutUrl: string | null;
+  invoiceUrl: string;
+  gatewayConfigured: boolean;
+}> {
+  return apiRequest('/api/wallet/topup', {
+    method: 'POST',
+    body: JSON.stringify({ amountSar }),
+  });
+}
+
+export function payWithWalletApi(payload: {
+  planId: PlanId;
+  billingCycle: BillingCycle;
+  type: 'new' | 'renew' | 'upgrade';
+}): Promise<{
+  ok: boolean;
+  subscription: SubscriptionDoc;
+  walletBalanceSar: number;
+  invoice: BillingInvoiceDoc;
+}> {
+  return apiRequest('/api/billing/pay-with-wallet', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// ---------- Bot Backups, Metrics, GitHub Pull, Invites, AI Command Gen ----------
+export function fetchBotBackupsApi(botId: string): Promise<{ backups: BotBackupDoc[] }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/backups`);
+}
+
+export function createBotBackupApi(botId: string, label?: string): Promise<{ backup: BotBackupDoc; backups: BotBackupDoc[] }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/backups`, {
+    method: 'POST',
+    body: JSON.stringify({ label }),
+  });
+}
+
+export function restoreBotBackupApi(botId: string, backupId: string): Promise<{ ok: boolean; files: BotFileDoc[] }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/backups/${encodeURIComponent(backupId)}/restore`, {
+    method: 'POST',
+  });
+}
+
+export function fetchBotMetricsApi(botId: string): Promise<{ currentRamMb: number; online: boolean; points: BotMetricPoint[] }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/metrics`);
+}
+
+export function updateBotScheduleApi(botId: string, payload: {
+  autoRestartSchedule?: AutoRestartSchedule;
+  githubRepoUrl?: string;
+  githubBranch?: string;
+}): Promise<{ bot: DiscordBotDoc }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function pullBotGithubApi(botId: string, repoUrl?: string, branch?: string): Promise<{
+  ok: boolean;
+  fileCount: number;
+  files: BotFileDoc[];
+  bot: DiscordBotDoc;
+}> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/github-pull`, {
+    method: 'POST',
+    body: JSON.stringify({ repoUrl, branch }),
+  });
+}
+
+export function fetchCollabInvitesApi(botId: string): Promise<{ invites: CollaboratorInviteDoc[] }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/collaborator-invites`);
+}
+
+export function createCollabInviteApi(botId: string, payload: {
+  label: string;
+  expiresHours: number;
+  permissions: BotCollaboratorPermissions;
+}): Promise<{ invite: CollaboratorInviteDoc; inviteUrl: string }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/collaborator-invites`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteCollabInviteApi(botId: string, token: string): Promise<{ ok: boolean }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/collaborator-invites/${encodeURIComponent(token)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function acceptCollabInviteApi(token: string): Promise<{ ok: boolean; botId: string; botName: string }> {
+  return apiRequest('/api/collaborator-invites/accept', {
+    method: 'POST',
+    body: JSON.stringify({ token }),
+  });
+}
+
+export function aiGenerateCommandApi(botId: string, description: string): Promise<{
+  filePath: string;
+  explanationAr: string;
+  code: string;
+}> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/ai-generate-command`, {
+    method: 'POST',
+    body: JSON.stringify({ description }),
+  });
+}
+
+// ---------- Support Tickets ----------
+export function fetchMyTicketsApi(): Promise<{ tickets: SupportTicketDoc[] }> {
+  return apiRequest('/api/tickets');
+}
+
+export function createTicketApi(payload: {
+  subject: string;
+  category: 'technical' | 'billing' | 'general';
+  body: string;
+}): Promise<{ ticket: SupportTicketDoc }> {
+  return apiRequest('/api/tickets', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function replyTicketApi(ticketId: string, body: string): Promise<{ ticket: SupportTicketDoc }> {
+  return apiRequest(`/api/tickets/${encodeURIComponent(ticketId)}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ body }),
+  });
+}
+
+export function adminFetchTicketsApi(): Promise<{ tickets: SupportTicketDoc[] }> {
+  return apiRequest('/api/admin/tickets');
+}
+
+export function adminUpdateTicketStatusApi(ticketId: string, status: TicketStatus): Promise<{ ticket: SupportTicketDoc }> {
+  return apiRequest(`/api/admin/tickets/${encodeURIComponent(ticketId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status }),
+  });
+}
+
+// ---------- Admin Revenue, Audit Log, DB Backups ----------
+export function adminFetchRevenueApi(): Promise<{ report: AdminRevenueReport }> {
+  return apiRequest('/api/admin/revenue');
+}
+
+export function adminFetchAuditLogsApi(): Promise<{ logs: AdminAuditLogDoc[] }> {
+  return apiRequest('/api/admin/audit-logs');
+}
+
+export function adminFetchDbBackupsApi(): Promise<{ backups: DbBackupFileInfo[] }> {
+  return apiRequest('/api/admin/db-backups');
+}
+
+export function adminCreateDbBackupApi(): Promise<{ ok: boolean; backup: { fileName: string; sizeBytes: number }; backups: DbBackupFileInfo[] }> {
+  return apiRequest('/api/admin/db-backups', { method: 'POST' });
+}
+
+
