@@ -524,6 +524,16 @@ export function createBillingCheckoutApi(payload: {
   });
 }
 
+export function verifyMyInvoiceApi(invoiceId: string): Promise<{
+  paid: boolean;
+  invoice: BillingInvoiceDoc;
+  walletBalanceSar: number;
+}> {
+  return apiRequest(`/api/billing/invoices/${encodeURIComponent(invoiceId)}/verify`, {
+    method: 'POST',
+  });
+}
+
 export function adminFetchInvoicesApi(): Promise<{ invoices: BillingInvoiceDoc[] }> {
   return apiRequest('/api/admin/invoices');
 }

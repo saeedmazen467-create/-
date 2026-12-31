@@ -6,6 +6,7 @@ import {
   createInvoiceAccessToken,
   extractZeroPaylinkResult,
   isValidCheckoutRedirectUrl,
+  isZeroOrderListPaidForInvoice,
   isZeroPaylinkStatusPaid,
   renderInvoiceHtml,
   verifyInvoiceAccessToken,
@@ -86,8 +87,23 @@ test('extractZeroPaylinkResult parses top-level and nested Zero paylink response
 test('isZeroPaylinkStatusPaid checks paid status and minimum expected SAR amount', () => {
   assert.equal(isZeroPaylinkStatusPaid({ status: 'active', amount: 26.25 }, 26.25), false);
   assert.equal(isZeroPaylinkStatusPaid({ status: 'paid', amount: 26.25 }, 26.25), true);
+  assert.equal(isZeroPaylinkStatusPaid({ status: 'delivered', amount: 5 }, 5), true);
   assert.equal(isZeroPaylinkStatusPaid({ data: { payment_status: 'completed', amount: 10 } }, 26.25), false);
   assert.equal(isZeroPaylinkStatusPaid({ data: { paid: true, amount: 30 } }, 26.25), true);
+  assert.equal(isZeroPaylinkStatusPaid({ data: { paid_count: 1, total_revenue: 5 } }, 5), true);
+  assert.equal(isZeroPaylinkStatusPaid({ data: { paid_count: 1, total_revenue: 2 } }, 5), false);
+});
+
+test('isZeroOrderListPaidForInvoice matches order number with paid/delivered status and valid amount', () => {
+  const payload = {
+    orders: [
+      { id: 'SAUK8619907', title: 'Q1 Host - Q1-20261231-P3MS', status: 'delivered', total: 5 },
+      { id: 'SAUK1111111', title: 'Q1 Host - Q1-20261231-ABCD', status: 'pending', total: 50 },
+    ],
+  };
+  assert.equal(isZeroOrderListPaidForInvoice(payload, 'Q1-20261231-P3MS', 5), true);
+  assert.equal(isZeroOrderListPaidForInvoice(payload, 'Q1-20261231-P3MS', 50), false);
+  assert.equal(isZeroOrderListPaidForInvoice(payload, 'Q1-20261231-ABCD', 50), false);
 });
 
 test('verifyStripeWebhookSignature validates fresh HMAC signatures', () => {

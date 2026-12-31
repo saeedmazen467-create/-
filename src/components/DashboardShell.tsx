@@ -64,6 +64,7 @@ import {
   topupWalletApi,
   transferBotOwnershipApi,
   updateBotPowerApi,
+  verifyMyInvoiceApi,
 } from '../services/apiClient';
 import { isValidDiscordSnowflake } from '../utils/accessControl';
 import { CreateBotModal } from './CreateBotModal';
@@ -1290,6 +1291,42 @@ export function DashboardShell({
                                     <ExternalLink className="w-3 h-3" />
                                     <span>عرض</span>
                                   </a>
+                                  {inv.status === 'pending' && (
+                                    <button
+                                      type="button"
+                                      disabled={billingBusyKey === `verify-${inv.id}`}
+                                      onClick={async () => {
+                                        setBillingNotice(null);
+                                        setBillingBusyKey(`verify-${inv.id}`);
+                                        try {
+                                          const r = await verifyMyInvoiceApi(inv.id);
+                                          await reloadBilling();
+                                          await onRefreshAuth();
+                                          setBillingNotice(
+                                            r.paid
+                                              ? {
+                                                  type: 'ok',
+                                                  text: `تم تأكيد السداد للطلب ${inv.orderNumber} وإضافة الرصيد/تفعيل الباقة فوراً!`,
+                                                }
+                                              : {
+                                                  type: 'err',
+                                                  text: `لم يصل تأكيد الدفع من متجر Zero للطلب ${inv.orderNumber} بعد. إذا تم الدفع بالفعل تواصل مع الإدارة لتأكيده فوراً.`,
+                                                },
+                                          );
+                                        } catch (err) {
+                                          setBillingNotice({
+                                            type: 'err',
+                                            text: err instanceof Error ? err.message : 'تعذر التحقق من حالة الدفع.',
+                                          });
+                                        } finally {
+                                          setBillingBusyKey(null);
+                                        }
+                                      }}
+                                      className="text-amber-300 hover:text-amber-200 font-medium cursor-pointer disabled:opacity-50"
+                                    >
+                                      {billingBusyKey === `verify-${inv.id}` ? 'جاري التحقق...' : 'تحقق من الدفع'}
+                                    </button>
+                                  )}
                                   {inv.status === 'pending' && inv.checkoutUrl && (
                                     <a
                                       href={inv.checkoutUrl}

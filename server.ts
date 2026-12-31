@@ -3352,8 +3352,36 @@ function buildUpgradeOptions(sub: SubscriptionDoc | null): BillingStatusResponse
     });
 }
 
-app.get('/api/billing/me', requireAuth, (req: AuthedRequest, res) => {
+const userBillingVerifyCooldown = new Map<string, number>();
+
+app.get('/api/billing/me', requireAuth, async (req: AuthedRequest, res) => {
   const ctx = req.authCtx!;
+  // Auto-check recent pending gateway invoices (throttled every 15s per user) so paid orders credit right away
+  const lastCheck = userBillingVerifyCooldown.get(ctx.discordId) || 0;
+  if (Date.now() - lastCheck > 15_000) {
+    userBillingVerifyCooldown.set(ctx.discordId, Date.now());
+    const pending = Object.values(db.invoices || {})
+      .filter(
+        (inv) =>
+          inv.userId === ctx.discordId &&
+          inv.status === 'pending' &&
+          Boolean(inv.providerPaymentId) &&
+          inv.provider !== 'manual' &&
+          Date.now() - inv.createdAtMs <= 48 * 60 * 60 * 1000,
+      )
+      .sort((a, b) => b.createdAtMs - a.createdAtMs)
+      .slice(0, 5);
+    for (const inv of pending) {
+      try {
+        const paid = await verifyProviderInvoicePaid(inv);
+        if (paid) {
+          await fulfillPaidInvoice(inv);
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    }
+  }
   const sub = db.subscriptions[ctx.discordId] || null;
   const invoices = Object.values(db.invoices || {})
     .filter((inv) => inv.userId === ctx.discordId)
@@ -3533,6 +3561,47 @@ app.get('/api/payments/verify', async (req, res) => {
   res.redirect(`${getAppUrl()}/?billing=pending&order=${encodeURIComponent(invoice.orderNumber)}`);
 });
 
+// Client/Admin one-click manual verification of a pending invoice against the store API
+app.post('/api/billing/invoices/:invoiceId/verify', requireTrustedOrigin, requireAuth, async (req: AuthedRequest, res) => {
+  const ctx = req.authCtx!;
+  const invoice = (db.invoices || {})[req.params.invoiceId];
+  if (!invoice) {
+    res.status(404).json({ error: 'الفاتورة غير موجودة.' });
+    return;
+  }
+  if (invoice.userId !== ctx.discordId && !ctx.isAdmin) {
+    res.status(403).json({ error: 'غير مصرح بالتحقق من هذه الفاتورة.' });
+    return;
+  }
+  if (invoice.status === 'paid') {
+    res.json({
+      paid: true,
+      invoice: { ...invoice, invoiceUrl: getInvoiceAbsoluteUrl(invoice.id) },
+      walletBalanceSar: Number(db.wallets?.[invoice.userId] || 0),
+    });
+    return;
+  }
+  try {
+    const confirmed = await verifyProviderInvoicePaid(invoice);
+    if (confirmed) {
+      await fulfillPaidInvoice(invoice);
+      res.json({
+        paid: true,
+        invoice: { ...invoice, invoiceUrl: getInvoiceAbsoluteUrl(invoice.id) },
+        walletBalanceSar: Number(db.wallets?.[invoice.userId] || 0),
+      });
+      return;
+    }
+  } catch (err) {
+    console.error('Manual invoice verify error:', err);
+  }
+  res.json({
+    paid: false,
+    invoice: { ...invoice, invoiceUrl: getInvoiceAbsoluteUrl(invoice.id) },
+    walletBalanceSar: Number(db.wallets?.[invoice.userId] || 0),
+  });
+});
+
 // Payment provider webhook / per-invoice callback (strictly authenticated + re-verified with provider API)
 app.post('/api/payments/webhook', async (req: Request & { rawBody?: Buffer }, res) => {
   const webhookSecret = process.env['PAYMENT_WEBHOOK_SECRET']?.trim();
@@ -3579,6 +3648,14 @@ app.post('/api/payments/webhook', async (req: Request & { rawBody?: Buffer }, re
     const providerPayId = String(req.body?.data?.id || req.body?.id || req.body?.paylink_id || '');
     if (providerPayId) {
       invoice = Object.values(db.invoices || {}).find((inv) => inv.providerPaymentId === providerPayId) as BillingInvoiceDoc;
+    }
+  }
+  if (!invoice) {
+    const rawStr = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body || {});
+    const orderMatch = rawStr.match(/Q1-\d{8}-[A-Z0-9]{4}/i);
+    if (orderMatch) {
+      const targetOrder = orderMatch[0].toUpperCase();
+      invoice = Object.values(db.invoices || {}).find((inv) => inv.orderNumber.toUpperCase() === targetOrder) as BillingInvoiceDoc;
     }
   }
   if (!invoice) {
@@ -4593,8 +4670,8 @@ async function startServer() {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`Q1 Host full-stack server listening on http://0.0.0.0:${port}`);
-    setTimeout(() => void runSubscriptionBillingSweep(), 15_000);
-    setInterval(() => void runSubscriptionBillingSweep(), 10 * 60 * 1000);
+    setTimeout(() => void runSubscriptionBillingSweep(), 10_000);
+    setInterval(() => void runSubscriptionBillingSweep(), 60 * 1000);
     setTimeout(() => void runPlatformMaintenanceSweep(), 25_000);
     setInterval(() => void runPlatformMaintenanceSweep(), 5 * 60 * 1000);
     setInterval(() => sampleAllRunningBotMetrics(), 30_000);

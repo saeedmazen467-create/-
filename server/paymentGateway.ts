@@ -173,33 +173,143 @@ export function extractZeroPaylinkResult(payload: unknown, baseOrigin?: string):
   return { id: finalId, url: foundUrl };
 }
 
+const ZERO_PAID_STATUSES = new Set([
+  'paid',
+  'completed',
+  'succeeded',
+  'captured',
+  'success',
+  'delivered',
+  'fulfilled',
+  'settled',
+]);
+
 export function isZeroPaylinkStatusPaid(payload: unknown, expectedAmountDisplay: number): boolean {
-  if (!payload || typeof payload !== 'object') return false;
-  const root = payload as Record<string, unknown>;
-  const nested = root['data'] && typeof root['data'] === 'object' ? (root['data'] as Record<string, unknown>) : null;
-  const target = nested || root;
+  const root = asObject(payload);
+  if (!root) return false;
+  const dataObj = asObject(root['data']);
+  const candidates = [
+    asObject(dataObj?.['paylink']),
+    asObject(dataObj?.['analytics']),
+    asObject(dataObj?.['order']),
+    asObject(dataObj?.['data']),
+    dataObj,
+    asObject(root['paylink']),
+    asObject(root['analytics']),
+    asObject(root['order']),
+    root,
+  ].filter((obj): obj is Record<string, unknown> => Boolean(obj));
 
-  const statusVal = String(
-    target['payment_status'] ?? target['status'] ?? root['payment_status'] ?? root['status'] ?? '',
-  )
-    .trim()
-    .toLowerCase();
-  const isPaidFlag =
-    target['paid'] === true ||
-    root['paid'] === true ||
-    ['paid', 'completed', 'succeeded', 'captured', 'success'].includes(statusVal);
+  for (const target of candidates) {
+    const statusVal = String(
+      target['payment_status'] ??
+        target['paymentStatus'] ??
+        target['order_status'] ??
+        target['orderStatus'] ??
+        target['status'] ??
+        target['state'] ??
+        '',
+    )
+      .trim()
+      .toLowerCase();
 
-  if (!isPaidFlag) return false;
+    const paidCount = Number(
+      target['paid_count'] ??
+        target['paidCount'] ??
+        target['payments_count'] ??
+        target['paymentsCount'] ??
+        target['orders_count'] ??
+        target['ordersCount'] ??
+        target['completed_orders'] ??
+        target['completedOrders'] ??
+        target['times_used'] ??
+        target['timesUsed'] ??
+        0,
+    );
 
-  const rawAmount = target['amount'] ?? target['total'] ?? target['amount_paid'];
-  if (rawAmount !== undefined && rawAmount !== null && Number.isFinite(Number(rawAmount))) {
-    const num = Number(rawAmount);
-    // Zero paylinks normally express amount in SAR (e.g. 26.25), allow tiny rounding tolerance
-    if (num > 0 && num + 0.05 < expectedAmountDisplay) {
-      return false;
+    const paidTotal = Number(
+      target['total_paid'] ??
+        target['totalPaid'] ??
+        target['total_revenue'] ??
+        target['totalRevenue'] ??
+        target['revenue'] ??
+        target['amount_paid'] ??
+        target['amountPaid'] ??
+        0,
+    );
+
+    const isPaidFlag =
+      target['paid'] === true ||
+      target['is_paid'] === true ||
+      target['isPaid'] === true ||
+      ZERO_PAID_STATUSES.has(statusVal) ||
+      (Number.isFinite(paidTotal) && paidTotal > 0 && paidTotal + 0.05 >= expectedAmountDisplay) ||
+      (Number.isFinite(paidCount) && paidCount > 0 && (!Number.isFinite(paidTotal) || paidTotal === 0 || paidTotal + 0.05 >= expectedAmountDisplay));
+
+    if (!isPaidFlag) {
+      // Also check nested orders array on a paylink detail payload
+      const nestedOrders = target['orders'] ?? target['payments'] ?? target['transactions'];
+      if (Array.isArray(nestedOrders)) {
+        const anyPaid = nestedOrders.some((entry) => isZeroPaylinkStatusPaid(entry, expectedAmountDisplay));
+        if (anyPaid) return true;
+      }
+      continue;
+    }
+
+    const rawAmount = target['amount'] ?? target['total'] ?? target['amount_paid'] ?? target['amountPaid'] ?? target['price'];
+    if (rawAmount !== undefined && rawAmount !== null && Number.isFinite(Number(rawAmount))) {
+      const num = Number(rawAmount);
+      if (num > 0 && num + 0.05 < expectedAmountDisplay) {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+export function isZeroOrderListPaidForInvoice(
+  payload: unknown,
+  orderNumber: string,
+  expectedAmountDisplay: number,
+  providerPaymentId?: string,
+): boolean {
+  const needle = orderNumber.trim().toUpperCase();
+  if (!needle) return false;
+  const root = asObject(payload);
+  const dataObj = asObject(root?.['data']);
+  const arr = Array.isArray(payload)
+    ? payload
+    : Array.isArray(root?.['orders'])
+      ? (root['orders'] as unknown[])
+      : Array.isArray(dataObj?.['orders'])
+        ? (dataObj['orders'] as unknown[])
+        : Array.isArray(root?.['data'])
+          ? (root['data'] as unknown[])
+          : Array.isArray(dataObj?.['items'])
+            ? (dataObj['items'] as unknown[])
+            : [];
+
+  for (const item of arr) {
+    const obj = asObject(item);
+    if (!obj) continue;
+    let serialized = '';
+    try {
+      serialized = JSON.stringify(obj).toUpperCase();
+    } catch {
+      continue;
+    }
+    const matchesOrderNumber = serialized.includes(needle);
+    const matchesPaylinkId = Boolean(
+      providerPaymentId && providerPaymentId.length >= 4 && serialized.includes(providerPaymentId.toUpperCase()),
+    );
+    if (!matchesOrderNumber && !matchesPaylinkId) continue;
+
+    if (isZeroPaylinkStatusPaid(obj, expectedAmountDisplay)) {
+      return true;
     }
   }
-  return true;
+  return false;
 }
 
 export function isValidCheckoutRedirectUrl(url: string | undefined): url is string {
@@ -232,10 +342,10 @@ function buildZeroBaseUrls(primaryBase: string): string[] {
 function buildZeroCandidatePaths(path: string): string[] {
   const storeId = String(process.env['ZERO_STORE_ID'] || '').trim();
   const paths = [path];
-  if (storeId && path.startsWith('/paylinks')) {
-    paths.push(`/dashboard/${encodeURIComponent(storeId)}${path}`);
-  }
-  if (storeId && path.startsWith('/quick-paylinks')) {
+  if (
+    storeId &&
+    (path.startsWith('/paylinks') || path.startsWith('/quick-paylinks') || path.startsWith('/orders'))
+  ) {
     paths.push(`/dashboard/${encodeURIComponent(storeId)}${path}`);
   }
   return paths;
@@ -439,16 +549,38 @@ export async function verifyProviderInvoicePaid(invoice: BillingInvoiceDoc): Pro
     const apiKey = process.env['ZERO_API_KEY']?.trim();
     if (!apiKey) return false;
     const encodedId = encodeURIComponent(invoice.providerPaymentId);
+
     const primary = await fetchZeroApi(`/paylinks/${encodedId}`, { method: 'GET' });
     if (primary.res.ok && primary.parsed && isZeroPaylinkStatusPaid(primary.parsed, invoice.displayAmount)) {
       return true;
     }
-    if (primary.res.status === 404 || primary.parsed === null) {
-      const quick = await fetchZeroApi(`/quick-paylinks/${encodedId}/status`, { method: 'GET' });
-      if (quick.res.ok && quick.parsed) {
-        return isZeroPaylinkStatusPaid(quick.parsed, invoice.displayAmount);
-      }
+
+    const analytics = await fetchZeroApi(`/paylinks/${encodedId}/analytics`, { method: 'GET' });
+    if (analytics.res.ok && analytics.parsed && isZeroPaylinkStatusPaid(analytics.parsed, invoice.displayAmount)) {
+      return true;
     }
+
+    const quick = await fetchZeroApi(`/quick-paylinks/${encodedId}/status`, { method: 'GET' });
+    if (quick.res.ok && quick.parsed && isZeroPaylinkStatusPaid(quick.parsed, invoice.displayAmount)) {
+      return true;
+    }
+
+    const orders = await fetchZeroApi('/orders', { method: 'GET' });
+    if (
+      orders.res.ok &&
+      orders.parsed &&
+      isZeroOrderListPaidForInvoice(orders.parsed, invoice.orderNumber, invoice.displayAmount, invoice.providerPaymentId)
+    ) {
+      return true;
+    }
+
+    console.info('[Zero Verify] Invoice still pending after checking paylink/analytics/orders', {
+      orderNumber: invoice.orderNumber,
+      providerPaymentId: invoice.providerPaymentId,
+      primaryStatus: primary.res.status,
+      primarySnippet: primary.text.slice(0, 180),
+      ordersStatus: orders.res.status,
+    });
     return false;
   }
 
