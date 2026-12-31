@@ -54,6 +54,29 @@ test('extractZeroPaylinkResult parses top-level and nested Zero paylink response
     }),
     { id: 'pl_999', url: 'https://00pays.com/paylink/999' },
   );
+  assert.deepEqual(
+    extractZeroPaylinkResult({
+      data: {
+        data: {
+          id: 'pl_camel',
+          shortUrl: 'https://00pays.com/p/abc',
+        },
+      },
+    }),
+    { id: 'pl_camel', url: 'https://00pays.com/p/abc' },
+  );
+  assert.deepEqual(
+    extractZeroPaylinkResult({ id: 'pl_slug', slug: 'my-order-49' }, 'https://00pays.com/api/v1'),
+    { id: 'pl_slug', url: 'https://00pays.com/paylink/my-order-49' },
+  );
+  assert.deepEqual(
+    extractZeroPaylinkResult({ id: 'pl_rel', url: '/paylink/rel-1' }, 'https://zero.com.sa/api/v1'),
+    { id: 'pl_rel', url: 'https://zero.com.sa/paylink/rel-1' },
+  );
+  assert.equal(
+    extractZeroPaylinkResult({ id: 'pl_proto_rel', url: '//evil.com/pay' }),
+    null,
+  );
   assert.equal(
     extractZeroPaylinkResult({ id: 'pl_bad', url: 'javascript:alert(1)' }),
     null,

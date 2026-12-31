@@ -69,30 +69,108 @@ export function getZeroApiBaseUrl(): string {
   return raw.replace(/\/+$/, '');
 }
 
-export function extractZeroPaylinkResult(payload: unknown): { id: string; url: string } | null {
-  if (!payload || typeof payload !== 'object') return null;
-  const root = payload as Record<string, unknown>;
-  const nested = root['data'] && typeof root['data'] === 'object' ? (root['data'] as Record<string, unknown>) : null;
-  const paylinkObj =
-    root['paylink'] && typeof root['paylink'] === 'object'
-      ? (root['paylink'] as Record<string, unknown>)
-      : nested?.['paylink'] && typeof nested['paylink'] === 'object'
-        ? (nested['paylink'] as Record<string, unknown>)
-        : null;
-  const candidate = paylinkObj || nested || root;
-  const rawId = candidate['id'] ?? candidate['paylink_id'] ?? root['id'] ?? '';
-  const rawUrl =
-    candidate['url'] ??
-    candidate['payment_url'] ??
-    candidate['checkout_url'] ??
-    candidate['link'] ??
-    root['url'] ??
-    root['payment_url'] ??
-    '';
-  const id = typeof rawId === 'string' || typeof rawId === 'number' ? String(rawId).trim() : '';
-  const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
-  if (!id || !isValidCheckoutRedirectUrl(url)) return null;
-  return { id, url };
+function asObject(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
+}
+
+function normalizeZeroOrigin(baseUrl?: string): string {
+  try {
+    const parsed = new URL(baseUrl || getZeroApiBaseUrl());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.origin;
+  } catch {
+    // fallback below
+  }
+  return 'https://zero.com.sa';
+}
+
+export function extractZeroPaylinkResult(payload: unknown, baseOrigin?: string): { id: string; url: string } | null {
+  const root = asObject(payload);
+  if (!root) return null;
+  const dataObj = asObject(root['data']);
+  const candidates = [
+    asObject(dataObj?.['paylink']),
+    asObject(dataObj?.['quickPaylink']),
+    asObject(dataObj?.['quick_paylink']),
+    asObject(dataObj?.['data']),
+    dataObj,
+    asObject(root['paylink']),
+    asObject(root['quickPaylink']),
+    asObject(root['quick_paylink']),
+    asObject(root['result']),
+    asObject(root['item']),
+    root,
+  ].filter((obj): obj is Record<string, unknown> => Boolean(obj));
+
+  const urlKeys = [
+    'url',
+    'payment_url',
+    'paymentUrl',
+    'checkout_url',
+    'checkoutUrl',
+    'pay_url',
+    'payUrl',
+    'short_url',
+    'shortUrl',
+    'share_url',
+    'shareUrl',
+    'paylink_url',
+    'paylinkUrl',
+    'redirect_url',
+    'redirectUrl',
+    'link',
+    'href',
+  ];
+  const idKeys = ['id', 'paylink_id', 'paylinkId', '_id', 'uuid', 'code', 'slug'];
+
+  const origin = normalizeZeroOrigin(baseOrigin);
+  let foundId = '';
+  let foundUrl = '';
+  let foundSlug = '';
+
+  for (const cand of candidates) {
+    if (!foundId) {
+      for (const k of idKeys) {
+        const v = cand[k];
+        if ((typeof v === 'string' || typeof v === 'number') && String(v).trim()) {
+          foundId = String(v).trim();
+          break;
+        }
+      }
+    }
+    if (!foundUrl) {
+      for (const k of urlKeys) {
+        const v = cand[k];
+        if (typeof v !== 'string') continue;
+        const trimmed = v.trim();
+        if (!trimmed) continue;
+        if (isValidCheckoutRedirectUrl(trimmed)) {
+          foundUrl = trimmed;
+          break;
+        }
+        // Safely resolve single-leading-slash paths like "/paylink/abc123"
+        if (/^\/[^/]/.test(trimmed)) {
+          const resolved = `${origin}${trimmed}`;
+          if (isValidCheckoutRedirectUrl(resolved)) {
+            foundUrl = resolved;
+            break;
+          }
+        }
+      }
+    }
+    if (!foundSlug) {
+      const s = cand['slug'] ?? cand['short_code'] ?? cand['shortCode'];
+      if (typeof s === 'string' && /^[A-Za-z0-9_-]{3,80}$/.test(s.trim())) {
+        foundSlug = s.trim();
+      }
+    }
+  }
+
+  if (!foundUrl && foundSlug) {
+    foundUrl = `${origin}/paylink/${encodeURIComponent(foundSlug)}`;
+  }
+  const finalId = foundId || foundSlug;
+  if (!finalId || !isValidCheckoutRedirectUrl(foundUrl)) return null;
+  return { id: finalId, url: foundUrl };
 }
 
 export function isZeroPaylinkStatusPaid(payload: unknown, expectedAmountDisplay: number): boolean {
@@ -140,23 +218,67 @@ export interface CreateCheckoutResult {
   checkoutUrl: string;
 }
 
-async function fetchZeroApi(path: string, init: RequestInit): Promise<Response> {
+function buildZeroBaseUrls(primaryBase: string): string[] {
+  const cleanPrimary = primaryBase.replace(/\/+$/, '');
+  const list = [cleanPrimary];
+  if (/^https:\/\/zero\.com\.sa\/api\/v1$/i.test(cleanPrimary)) {
+    list.push('https://00pays.com/api/v1');
+  } else if (/^https:\/\/00pays\.com\/api\/v1$/i.test(cleanPrimary)) {
+    list.push('https://zero.com.sa/api/v1');
+  }
+  return list;
+}
+
+function buildZeroCandidatePaths(path: string): string[] {
+  const storeId = String(process.env['ZERO_STORE_ID'] || '').trim();
+  const paths = [path];
+  if (storeId && path.startsWith('/paylinks')) {
+    paths.push(`/dashboard/${encodeURIComponent(storeId)}${path}`);
+  }
+  if (storeId && path.startsWith('/quick-paylinks')) {
+    paths.push(`/dashboard/${encodeURIComponent(storeId)}${path}`);
+  }
+  return paths;
+}
+
+async function fetchZeroApi(
+  path: string,
+  init: RequestInit,
+): Promise<{ res: Response; usedUrl: string; text: string; parsed: unknown }> {
   const apiKey = process.env['ZERO_API_KEY']!.trim();
-  const baseUrl = getZeroApiBaseUrl();
   const headers: Record<string, string> = {
     Authorization: `Bearer ${apiKey}`,
     Accept: 'application/json',
     'Content-Type': 'application/json',
     ...((init.headers as Record<string, string> | undefined) || {}),
   };
-  let res = await fetch(`${baseUrl}${path}`, { ...init, headers });
-  // Some Zero accounts expose store-scoped routes under /dashboard/:storeId/paylinks
-  const storeId = String(process.env['ZERO_STORE_ID'] || '').trim();
-  if (res.status === 404 && storeId && path.startsWith('/paylinks')) {
-    const storePath = `/dashboard/${encodeURIComponent(storeId)}${path}`;
-    res = await fetch(`${baseUrl}${storePath}`, { ...init, headers });
+  const bases = buildZeroBaseUrls(getZeroApiBaseUrl());
+  const paths = buildZeroCandidatePaths(path);
+
+  let lastResult: { res: Response; usedUrl: string; text: string; parsed: unknown } | null = null;
+  for (const base of bases) {
+    for (const p of paths) {
+      const usedUrl = `${base}${p}`;
+      const res = await fetch(usedUrl, { ...init, headers });
+      const text = await res.text();
+      let parsed: unknown = null;
+      try {
+        parsed = text ? JSON.parse(text) : null;
+      } catch {
+        parsed = null;
+      }
+      lastResult = { res, usedUrl, text, parsed };
+      // Stop on any real JSON response (success or non-404 API error such as 401/422)
+      const isHtml = /^\s*</.test(text);
+      if (parsed !== null && res.status !== 404) {
+        return lastResult;
+      }
+      if (!isHtml && res.status !== 404 && !res.ok) {
+        return lastResult;
+      }
+    }
   }
-  return res;
+  return lastResult!;
 }
 
 export async function createProviderCheckout(params: {
@@ -189,17 +311,10 @@ export async function createProviderCheckout(params: {
         user_id: invoice.userId,
       },
     };
-    const res = await fetchZeroApi('/paylinks', {
+    const { res, usedUrl, text, parsed } = await fetchZeroApi('/paylinks', {
       method: 'POST',
       body: JSON.stringify(body),
     });
-    const text = await res.text();
-    let parsed: unknown = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
-    }
     if (!res.ok) {
       const msg =
         parsed && typeof parsed === 'object'
@@ -209,11 +324,33 @@ export async function createProviderCheckout(params: {
                 '',
             )
           : '';
-      throw new Error(msg || `تعذر إنشاء رابط دفع من متجر Zero (${res.status}).`);
+      console.error('[Zero Paylinks] Error response', {
+        url: usedUrl,
+        status: res.status,
+        bodySnippet: text.slice(0, 240),
+      });
+      throw new Error(msg || `تعذر إنشاء رابط دفع من متجر Zero (HTTP ${res.status}).`);
     }
-    const result = extractZeroPaylinkResult(parsed);
+    const result = extractZeroPaylinkResult(parsed, usedUrl);
     if (!result) {
-      throw new Error('استجابة متجر Zero لم تتضمن رابط دفع صالح.');
+      const keys =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? Object.keys(parsed as Record<string, unknown>).slice(0, 8).join(', ')
+          : '';
+      const isHtml = /^\s*</.test(text);
+      console.error('[Zero Paylinks] Unexpected success response', {
+        url: usedUrl,
+        status: res.status,
+        contentType: res.headers.get('content-type') || '',
+        keys,
+        bodySnippet: text.slice(0, 240),
+      });
+      const detail = isHtml
+        ? `HTML بدلاً من JSON من ${new URL(usedUrl).host}`
+        : keys
+          ? `الحقول المستلمة: ${keys}`
+          : `HTTP ${res.status}`;
+      throw new Error(`استجابة متجر Zero لم تتضمن رابط دفع صالح (${detail}).`);
     }
     return {
       provider: 'zero',
@@ -301,12 +438,18 @@ export async function verifyProviderInvoicePaid(invoice: BillingInvoiceDoc): Pro
   if (invoice.provider === 'zero') {
     const apiKey = process.env['ZERO_API_KEY']?.trim();
     if (!apiKey) return false;
-    const res = await fetchZeroApi(`/paylinks/${encodeURIComponent(invoice.providerPaymentId)}`, {
-      method: 'GET',
-    });
-    if (!res.ok) return false;
-    const data = (await res.json()) as unknown;
-    return isZeroPaylinkStatusPaid(data, invoice.displayAmount);
+    const encodedId = encodeURIComponent(invoice.providerPaymentId);
+    const primary = await fetchZeroApi(`/paylinks/${encodedId}`, { method: 'GET' });
+    if (primary.res.ok && primary.parsed && isZeroPaylinkStatusPaid(primary.parsed, invoice.displayAmount)) {
+      return true;
+    }
+    if (primary.res.status === 404 || primary.parsed === null) {
+      const quick = await fetchZeroApi(`/quick-paylinks/${encodedId}/status`, { method: 'GET' });
+      if (quick.res.ok && quick.parsed) {
+        return isZeroPaylinkStatusPaid(quick.parsed, invoice.displayAmount);
+      }
+    }
+    return false;
   }
 
   if (invoice.provider === 'moyasar') {
