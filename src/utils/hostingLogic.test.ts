@@ -3,13 +3,17 @@ import assert from 'node:assert/strict';
 import {
   buildDiscordInviteUrl,
   canCreateBot,
+  calculateUpgradeDiffSar,
   detectLanguageFromPath,
   filterBots,
   formatRamMb,
   formatUptime,
   generateActivationCode,
+  getCyclePriceSar,
   getDurationDaysForCycle,
   getPlanLimits,
+  getPlanMonthlySar,
+  getPlanYearlySar,
   getRemainingDays,
   isSubscriptionActive,
   isValidActivationCodeFormat,
@@ -19,7 +23,7 @@ import {
   validateEnvKey,
   validateFilePath,
 } from './hostingLogic';
-import type { DiscordBotDoc, SubscriptionDoc } from '../types/hosting';
+import type { DiscordBotDoc, PlanSpec, SubscriptionDoc } from '../types/hosting';
 
 const NOW = 1_700_000_000_000;
 const DAY_MS = 86_400_000;
@@ -147,3 +151,54 @@ test('console command processor returns expected state transitions', () => {
   assert.equal(processConsoleCommand('ping', bot).level, 'warn');
   assert.equal(processConsoleCommand('ping', makeBot({ status: 'online' })).level, 'info');
 });
+
+test('SAR plan pricing helpers return exact SAR values and fall back to USD conversion', () => {
+  const starterSar: PlanSpec = {
+    id: 'starter',
+    nameAr: 'بداية',
+    audienceAr: 'للبدء',
+    priceMonthlyUsd: 10,
+    priceYearlyUsd: 100,
+    priceMonthlySar: 25,
+    priceYearlySar: 250,
+    maxBots: 2,
+    maxRamMb: 1024,
+    maxStorageMb: 5120,
+    cpuLimitPct: 100,
+    backupFrequencyAr: 'أسبوعي',
+    supportLevelAr: 'تذاكر',
+  };
+  const proSar: PlanSpec = {
+    ...starterSar,
+    id: 'pro',
+    nameAr: 'احترافي',
+    priceMonthlyUsd: 20,
+    priceYearlyUsd: 200,
+    priceMonthlySar: 55,
+    priceYearlySar: 550,
+    maxBots: 6,
+  };
+  const legacyPlan: PlanSpec = {
+    ...starterSar,
+    priceMonthlySar: undefined,
+    priceYearlySar: undefined,
+  };
+
+  assert.equal(getPlanMonthlySar(starterSar), 25);
+  assert.equal(getPlanYearlySar(starterSar), 250);
+  assert.equal(getCyclePriceSar(starterSar, 'monthly'), 25);
+  assert.equal(getCyclePriceSar(starterSar, 'quarterly'), 75);
+  assert.equal(getCyclePriceSar(starterSar, 'yearly'), 250);
+
+  // Legacy plan without explicit SAR fields falls back to USD * rate
+  assert.equal(getPlanMonthlySar(legacyPlan, 3.75), 37.5);
+  assert.equal(getPlanYearlySar(legacyPlan, 3.75), 375);
+
+  const sub = makeSub({ planId: 'starter', expiresAt: new Date(NOW + 15 * DAY_MS) });
+  const diff = calculateUpgradeDiffSar(sub, starterSar, proSar, 3.75, NOW);
+  assert.equal(diff.remainingDays, 15);
+  assert.equal(diff.fullPrice, 55);
+  assert.equal(diff.creditApplied, 12.5);
+  assert.equal(diff.payAmount, 15);
+});
+

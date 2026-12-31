@@ -182,6 +182,62 @@ export function calculateUpgradeDiff(
   };
 }
 
+export function getPlanMonthlySar(plan: PlanSpec, sarRate = 3.75): number {
+  if (typeof plan.priceMonthlySar === 'number' && Number.isFinite(plan.priceMonthlySar) && plan.priceMonthlySar >= 0) {
+    return Math.round(plan.priceMonthlySar * 100) / 100;
+  }
+  const usd = Math.max(0, Number(plan.priceMonthlyUsd) || 0);
+  const rate = Number.isFinite(sarRate) && sarRate > 0 ? sarRate : 3.75;
+  return Math.round(usd * rate * 100) / 100;
+}
+
+export function getPlanYearlySar(plan: PlanSpec, sarRate = 3.75): number {
+  if (typeof plan.priceYearlySar === 'number' && Number.isFinite(plan.priceYearlySar) && plan.priceYearlySar >= 0) {
+    return Math.round(plan.priceYearlySar * 100) / 100;
+  }
+  const usd = Math.max(0, Number(plan.priceYearlyUsd) || 0);
+  const rate = Number.isFinite(sarRate) && sarRate > 0 ? sarRate : 3.75;
+  return Math.round(usd * rate * 100) / 100;
+}
+
+export function getCyclePriceSar(plan: PlanSpec, cycle: BillingCycle, sarRate = 3.75): number {
+  const monthly = getPlanMonthlySar(plan, sarRate);
+  if (cycle === 'yearly') {
+    const yearly = getPlanYearlySar(plan, sarRate);
+    return yearly > 0 ? yearly : Math.round(monthly * 10 * 100) / 100;
+  }
+  if (cycle === 'quarterly') {
+    return Math.round(monthly * 3 * 100) / 100;
+  }
+  return monthly;
+}
+
+export function calculateUpgradeDiffSar(
+  sub: SubscriptionDoc | null | undefined,
+  currentPlan: PlanSpec,
+  targetPlan: PlanSpec,
+  sarRate = 3.75,
+  nowMs: number = Date.now(),
+): { remainingDays: number; fullPrice: number; creditApplied: number; payAmount: number } {
+  const remainingDays = getRemainingDays(sub, nowMs);
+  const fullPrice = getPlanMonthlySar(targetPlan, sarRate);
+  if (remainingDays <= 0 || !isSubscriptionActive(sub, nowMs)) {
+    return { remainingDays: 0, fullPrice, creditApplied: 0, payAmount: fullPrice };
+  }
+  const currentDaily = getPlanMonthlySar(currentPlan, sarRate) / 30;
+  const targetDaily = fullPrice / 30;
+  const cappedDays = Math.min(remainingDays, 365);
+  const creditApplied = Math.round(currentDaily * cappedDays * 100) / 100;
+  const rawDiff = Math.round((targetDaily - currentDaily) * cappedDays * 100) / 100;
+  const payAmount = Math.max(1, Math.min(fullPrice * Math.max(1, Math.ceil(cappedDays / 30)), rawDiff));
+  return {
+    remainingDays,
+    fullPrice,
+    creditApplied: Math.round(Math.min(creditApplied, fullPrice) * 100) / 100,
+    payAmount: Math.round(payAmount * 100) / 100,
+  };
+}
+
 export function generateOrderNumber(nowMs: number = Date.now()): string {
   const d = new Date(nowMs);
   const yyyy = d.getUTCFullYear();

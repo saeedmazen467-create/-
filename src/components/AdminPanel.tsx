@@ -39,7 +39,7 @@ import {
   isValidDiscordSnowflake,
   OWNER_DISCORD_ID,
 } from '../utils/accessControl';
-import { getRemainingDays, RUNTIME_LABELS } from '../utils/hostingLogic';
+import { getPlanMonthlySar, getPlanYearlySar, getRemainingDays, RUNTIME_LABELS } from '../utils/hostingLogic';
 import {
   addAdminStaffApi,
   adminActivateSubscriptionApi,
@@ -151,7 +151,11 @@ export function AdminPanel({
       setData(ov);
       const map = {} as Record<PlanId, PlanSpec>;
       for (const p of ov.plans) {
-        map[p.id] = { ...p };
+        map[p.id] = {
+          ...p,
+          priceMonthlySar: getPlanMonthlySar(p),
+          priceYearlySar: getPlanYearlySar(p),
+        };
       }
       setPlanDrafts(map);
     } catch (err) {
@@ -414,11 +418,15 @@ export function AdminPanel({
     const draft = planDrafts[planId];
     setSavingPlanId(planId);
     try {
+      const monthlySar = Math.max(0, Number(draft.priceMonthlySar ?? getPlanMonthlySar(draft)) || 0);
+      const yearlySar = Math.max(0, Number(draft.priceYearlySar ?? getPlanYearlySar(draft)) || 0);
       const res = await updateAdminPlan(planId, {
         nameAr: draft.nameAr,
         audienceAr: draft.audienceAr,
-        priceMonthlyUsd: Number(draft.priceMonthlyUsd),
-        priceYearlyUsd: Number(draft.priceYearlyUsd),
+        priceMonthlyUsd: Math.round((monthlySar / 3.75) * 100) / 100,
+        priceYearlyUsd: Math.round((yearlySar / 3.75) * 100) / 100,
+        priceMonthlySar: monthlySar,
+        priceYearlySar: yearlySar,
         maxBots: Number(draft.maxBots),
         backupFrequencyAr: draft.backupFrequencyAr,
         supportLevelAr: draft.supportLevelAr,
@@ -1229,25 +1237,25 @@ export function AdminPanel({
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">السعر الشهري ($)</label>
+                      <label className="block text-xs text-slate-400 mb-1">السعر الشهري (ر.س)</label>
                       <input
                         type="number"
                         min={0}
                         step="0.5"
-                        value={draft.priceMonthlyUsd}
-                        onChange={(e) => updateField('priceMonthlyUsd', Number(e.target.value))}
+                        value={draft.priceMonthlySar ?? getPlanMonthlySar(draft)}
+                        onChange={(e) => updateField('priceMonthlySar', Number(e.target.value))}
                         className="w-full px-3 py-2 rounded-lg bg-[#070A0F] border border-[#283246] text-xs font-mono text-white"
                         dir="ltr"
                       />
                     </div>
                     <div>
-                      <label className="block text-xs text-slate-400 mb-1">السعر السنوي ($)</label>
+                      <label className="block text-xs text-slate-400 mb-1">السعر السنوي (ر.س)</label>
                       <input
                         type="number"
                         min={0}
                         step="1"
-                        value={draft.priceYearlyUsd}
-                        onChange={(e) => updateField('priceYearlyUsd', Number(e.target.value))}
+                        value={draft.priceYearlySar ?? getPlanYearlySar(draft)}
+                        onChange={(e) => updateField('priceYearlySar', Number(e.target.value))}
                         className="w-full px-3 py-2 rounded-lg bg-[#070A0F] border border-[#283246] text-xs font-mono text-white"
                         dir="ltr"
                       />

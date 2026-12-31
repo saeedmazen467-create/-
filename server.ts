@@ -82,6 +82,7 @@ import {
   createProviderCheckout,
   getConfiguredPaymentProvider,
   getPaymentCurrency,
+  getUsdToSarRate,
   renderInvoiceHtml,
   verifyInvoiceAccessToken,
   verifyProviderInvoicePaid,
@@ -122,14 +123,18 @@ import {
 } from './server/geminiHelper.ts';
 import {
   calculateUpgradeDiff,
+  calculateUpgradeDiffSar,
   canCreateBot,
   detectLanguageFromPath,
   generateActivationCode,
   generateOrderNumber,
   getCyclePrice,
+  getCyclePriceSar,
   getDefaultStartCommand,
   getDurationDaysForCycle,
+  getPlanMonthlySar,
   getPlanTierRank,
+  getPlanYearlySar,
   getRemainingDays,
   getStarterFiles,
   getTimestampMillis,
@@ -3123,6 +3128,11 @@ app.put('/api/admin/plans/:planId', requireTrustedOrigin, requireAuth, requireAd
     typeof req.body?.supportLevelAr === 'string'
       ? req.body.supportLevelAr.trim().slice(0, 60)
       : current.supportLevelAr;
+  const sarRate = getUsdToSarRate();
+  const hasMonthlySar = req.body?.priceMonthlySar !== undefined && req.body?.priceMonthlySar !== null && req.body?.priceMonthlySar !== '';
+  const hasYearlySar = req.body?.priceYearlySar !== undefined && req.body?.priceYearlySar !== null && req.body?.priceYearlySar !== '';
+  const rawMonthlySar = hasMonthlySar ? Number(req.body.priceMonthlySar) : NaN;
+  const rawYearlySar = hasYearlySar ? Number(req.body.priceYearlySar) : NaN;
   const priceMonthlyUsd = Number(req.body?.priceMonthlyUsd);
   const priceYearlyUsd = Number(req.body?.priceYearlyUsd);
   const maxBots = Number(req.body?.maxBots);
@@ -3131,14 +3141,44 @@ app.put('/api/admin/plans/:planId', requireTrustedOrigin, requireAuth, requireAd
     res.status(400).json({ error: 'اسم الباقة مطلوب.' });
     return;
   }
-  if (!Number.isFinite(priceMonthlyUsd) || priceMonthlyUsd < 0 || priceMonthlyUsd > 10000) {
-    res.status(400).json({ error: 'السعر الشهري غير صحيح.' });
-    return;
+
+  let finalMonthlySar: number;
+  let finalYearlySar: number;
+  let finalMonthlyUsd: number;
+  let finalYearlyUsd: number;
+
+  if (hasMonthlySar) {
+    if (!Number.isFinite(rawMonthlySar) || rawMonthlySar < 0 || rawMonthlySar > 50000) {
+      res.status(400).json({ error: 'السعر الشهري (ر.س) غير صحيح.' });
+      return;
+    }
+    finalMonthlySar = Math.round(rawMonthlySar * 100) / 100;
+    finalMonthlyUsd = Math.round((finalMonthlySar / sarRate) * 100) / 100;
+  } else {
+    if (!Number.isFinite(priceMonthlyUsd) || priceMonthlyUsd < 0 || priceMonthlyUsd > 10000) {
+      res.status(400).json({ error: 'السعر الشهري غير صحيح.' });
+      return;
+    }
+    finalMonthlyUsd = Math.round(priceMonthlyUsd * 100) / 100;
+    finalMonthlySar = Math.round(finalMonthlyUsd * sarRate * 100) / 100;
   }
-  if (!Number.isFinite(priceYearlyUsd) || priceYearlyUsd < 0 || priceYearlyUsd > 100000) {
-    res.status(400).json({ error: 'السعر السنوي غير صحيح.' });
-    return;
+
+  if (hasYearlySar) {
+    if (!Number.isFinite(rawYearlySar) || rawYearlySar < 0 || rawYearlySar > 500000) {
+      res.status(400).json({ error: 'السعر السنوي (ر.س) غير صحيح.' });
+      return;
+    }
+    finalYearlySar = Math.round(rawYearlySar * 100) / 100;
+    finalYearlyUsd = Math.round((finalYearlySar / sarRate) * 100) / 100;
+  } else {
+    if (!Number.isFinite(priceYearlyUsd) || priceYearlyUsd < 0 || priceYearlyUsd > 100000) {
+      res.status(400).json({ error: 'السعر السنوي غير صحيح.' });
+      return;
+    }
+    finalYearlyUsd = Math.round(priceYearlyUsd * 100) / 100;
+    finalYearlySar = Math.round(finalYearlyUsd * sarRate * 100) / 100;
   }
+
   if (!Number.isInteger(maxBots) || maxBots < 1 || maxBots > 500) {
     res.status(400).json({ error: 'عدد البوتات يجب أن يكون عدداً صحيحاً بين 1 و 500.' });
     return;
@@ -3149,8 +3189,10 @@ app.put('/api/admin/plans/:planId', requireTrustedOrigin, requireAuth, requireAd
     id: planId,
     nameAr,
     audienceAr,
-    priceMonthlyUsd: Math.round(priceMonthlyUsd * 100) / 100,
-    priceYearlyUsd: Math.round(priceYearlyUsd * 100) / 100,
+    priceMonthlyUsd: finalMonthlyUsd,
+    priceYearlyUsd: finalYearlyUsd,
+    priceMonthlySar: finalMonthlySar,
+    priceYearlySar: finalYearlySar,
     maxBots,
     backupFrequencyAr: backupFrequencyAr || current.backupFrequencyAr,
     supportLevelAr: supportLevelAr || current.supportLevelAr,
@@ -3175,13 +3217,24 @@ function createBillingInvoiceRecord(params: {
   type: 'new' | 'renew' | 'upgrade';
   usdAmount: number;
   creditUsd?: number;
+  sarAmount?: number;
+  creditSar?: number;
   durationDays: number;
 }): BillingInvoiceDoc {
   const currency = getPaymentCurrency();
-  const { displayAmount, amountCents } = convertUsdToBillingAmount(params.usdAmount, currency);
-  const creditApplied = params.creditUsd
-    ? convertUsdToBillingAmount(params.creditUsd, currency).displayAmount
-    : 0;
+  const useExactSar = currency === 'SAR' && typeof params.sarAmount === 'number' && Number.isFinite(params.sarAmount);
+  const displayAmount = useExactSar
+    ? Math.max(0.5, Math.round(params.sarAmount! * 100) / 100)
+    : convertUsdToBillingAmount(params.usdAmount, currency).displayAmount;
+  const amountCents = useExactSar
+    ? Math.max(100, Math.round(displayAmount * 100))
+    : convertUsdToBillingAmount(params.usdAmount, currency).amountCents;
+  const creditApplied =
+    currency === 'SAR' && typeof params.creditSar === 'number' && Number.isFinite(params.creditSar)
+      ? Math.max(0, Math.round(params.creditSar * 100) / 100)
+      : params.creditUsd
+        ? convertUsdToBillingAmount(params.creditUsd, currency).displayAmount
+        : 0;
   const user = db.users[params.userId];
   const id = crypto.randomUUID();
   const provider = getConfiguredPaymentProvider();
@@ -3330,21 +3383,22 @@ function buildUpgradeOptions(sub: SubscriptionDoc | null): BillingStatusResponse
   const currentRank = getPlanTierRank(sub.planId);
   const currentPlan = db.plans[sub.planId] || PLAN_CATALOG.starter;
   const currency = getPaymentCurrency();
+  const sarRate = getUsdToSarRate();
   const ordered: PlanId[] = ['starter', 'pro', 'enterprise'];
   return ordered
     .filter((id) => getPlanTierRank(id) > currentRank)
     .map((id) => {
       const targetPlan = db.plans[id];
-      const diff = calculateUpgradeDiff(sub, currentPlan, targetPlan);
-      const fullConv = convertUsdToBillingAmount(diff.fullPrice, currency).displayAmount;
-      const creditConv = diff.creditApplied > 0 ? convertUsdToBillingAmount(diff.creditApplied, currency).displayAmount : 0;
-      const payConv = convertUsdToBillingAmount(diff.payAmount, currency).displayAmount;
+      const diff =
+        currency === 'SAR'
+          ? calculateUpgradeDiffSar(sub, currentPlan, targetPlan, sarRate)
+          : calculateUpgradeDiff(sub, currentPlan, targetPlan);
       return {
         planId: id,
         nameAr: targetPlan.nameAr,
-        fullPrice: fullConv,
-        creditApplied: creditConv,
-        payAmount: payConv,
+        fullPrice: diff.fullPrice,
+        creditApplied: diff.creditApplied,
+        payAmount: diff.payAmount,
         currency,
         maxBots: targetPlan.maxBots,
         maxRamMb: targetPlan.maxRamMb,
@@ -3431,8 +3485,11 @@ app.post('/api/billing/checkout', requireTrustedOrigin, requireAuth, async (req:
 
   const currentSub = db.subscriptions[ctx.discordId] || null;
   const targetPlan = db.plans[rawPlanId];
+  const sarRate = getUsdToSarRate();
   let usdAmount = getCyclePrice(targetPlan, billingCycle);
+  let sarAmount = getCyclePriceSar(targetPlan, billingCycle, sarRate);
   let creditUsd = 0;
+  let creditSar = 0;
   let durationDays = getDurationDaysForCycle(billingCycle);
   let finalType: 'new' | 'renew' | 'upgrade' = reqType;
   let previousPlanId: PlanId | undefined;
@@ -3447,10 +3504,13 @@ app.post('/api/billing/checkout', requireTrustedOrigin, requireAuth, async (req:
       return;
     }
     const currentPlan = db.plans[currentSub.planId] || PLAN_CATALOG.starter;
-    const diff = calculateUpgradeDiff(currentSub, currentPlan, targetPlan);
-    usdAmount = diff.payAmount;
-    creditUsd = diff.creditApplied;
-    durationDays = diff.remainingDays;
+    const diffUsd = calculateUpgradeDiff(currentSub, currentPlan, targetPlan);
+    const diffSar = calculateUpgradeDiffSar(currentSub, currentPlan, targetPlan, sarRate);
+    usdAmount = diffUsd.payAmount;
+    creditUsd = diffUsd.creditApplied;
+    sarAmount = diffSar.payAmount;
+    creditSar = diffSar.creditApplied;
+    durationDays = diffSar.remainingDays;
     previousPlanId = currentSub.planId;
   } else if (currentSub && isSubscriptionActive(currentSub) && currentSub.planId === rawPlanId) {
     finalType = 'renew';
@@ -3464,6 +3524,8 @@ app.post('/api/billing/checkout', requireTrustedOrigin, requireAuth, async (req:
     type: finalType,
     usdAmount,
     creditUsd,
+    sarAmount,
+    creditSar,
     durationDays,
   });
 
@@ -3738,6 +3800,7 @@ app.post(
         billingCycle: 'monthly',
         type: 'renew',
         usdAmount: getCyclePrice(plan, 'monthly'),
+        sarAmount: getCyclePriceSar(plan, 'monthly', getUsdToSarRate()),
         durationDays: 30,
       });
     }
@@ -3912,6 +3975,7 @@ async function runSubscriptionBillingSweep() {
               billingCycle: 'monthly',
               type: 'renew',
               usdAmount: getCyclePrice(plan, 'monthly'),
+              sarAmount: getCyclePriceSar(plan, 'monthly', getUsdToSarRate()),
               durationDays: 30,
             });
             try {
@@ -3953,6 +4017,7 @@ async function runSubscriptionBillingSweep() {
             billingCycle: 'monthly',
             type: 'renew',
             usdAmount: getCyclePrice(plan, 'monthly'),
+            sarAmount: getCyclePriceSar(plan, 'monthly', getUsdToSarRate()),
             durationDays: 30,
           });
           try {
@@ -4114,29 +4179,32 @@ app.post('/api/billing/pay-with-wallet', requireTrustedOrigin, requireAuth, asyn
     req.body?.type === 'renew' || req.body?.type === 'upgrade' ? req.body.type : 'new';
   const targetPlan = db.plans[rawPlanId] || PLAN_CATALOG.starter;
   const currentSub = db.subscriptions[ctx.discordId] || null;
-  const sarRate = Number(process.env['USD_TO_SAR_RATE'] || '3.75') || 3.75;
-
+  const sarRate = getUsdToSarRate();
   let usdAmount = getCyclePrice(targetPlan, billingCycle);
+  let priceSar = getCyclePriceSar(targetPlan, billingCycle, sarRate);
   let durationDays = billingCycle === 'yearly' ? 365 : billingCycle === 'quarterly' ? 90 : 30;
   let finalType: 'new' | 'renew' | 'upgrade' = reqType;
   let previousPlanId: PlanId | undefined;
   let creditUsd = 0;
+  let creditSar = 0;
 
   if (reqType === 'upgrade' && currentSub && isSubscriptionActive(currentSub)) {
     if (getPlanTierRank(rawPlanId) <= getPlanTierRank(currentSub.planId)) {
       res.status(400).json({ error: 'اختر باقة أعلى للترقية.' });
       return;
     }
-    const diff = calculateUpgradeDiff(currentSub, db.plans[currentSub.planId] || PLAN_CATALOG.starter, targetPlan);
-    usdAmount = diff.payAmount;
-    creditUsd = diff.creditApplied;
-    durationDays = diff.remainingDays;
+    const diffUsd = calculateUpgradeDiff(currentSub, db.plans[currentSub.planId] || PLAN_CATALOG.starter, targetPlan);
+    const diffSar = calculateUpgradeDiffSar(currentSub, db.plans[currentSub.planId] || PLAN_CATALOG.starter, targetPlan, sarRate);
+    usdAmount = diffUsd.payAmount;
+    creditUsd = diffUsd.creditApplied;
+    priceSar = diffSar.payAmount;
+    creditSar = diffSar.creditApplied;
+    durationDays = diffSar.remainingDays;
     previousPlanId = currentSub.planId;
   } else if (reqType === 'renew' && currentSub) {
     finalType = 'renew';
   }
 
-  const priceSar = Math.round(usdAmount * sarRate * 100) / 100;
   const balance = Number(db.wallets?.[ctx.discordId] || 0);
   if (balance + 0.001 < priceSar) {
     res.status(402).json({
@@ -4153,6 +4221,8 @@ app.post('/api/billing/pay-with-wallet', requireTrustedOrigin, requireAuth, asyn
     type: finalType,
     usdAmount,
     creditUsd,
+    sarAmount: priceSar,
+    creditSar,
     durationDays,
   });
   invoice.provider = 'manual';

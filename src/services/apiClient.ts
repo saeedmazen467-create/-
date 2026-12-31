@@ -90,6 +90,8 @@ export function updateAdminPlan(
     audienceAr: string;
     priceMonthlyUsd: number;
     priceYearlyUsd: number;
+    priceMonthlySar?: number;
+    priceYearlySar?: number;
     maxBots: number;
     backupFrequencyAr: string;
     supportLevelAr: string;

@@ -45,6 +45,7 @@ import {
   detectLanguageFromPath,
   filterBots,
   formatUptime,
+  getPlanMonthlySar,
   getRemainingDays,
   isValidActivationCodeFormat,
   normalizeActivationCode,
@@ -970,7 +971,7 @@ export function DashboardShell({
                         </p>
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                           {plans.map((p) => {
-                            const sar = (Math.round(p.priceMonthlyUsd * 3.75 * 100) / 100).toFixed(2);
+                            const sar = getPlanMonthlySar(p).toFixed(2);
                             const key = `new-${p.id}`;
                             return (
                               <button

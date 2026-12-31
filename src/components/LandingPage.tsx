@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { DiscordUserProfile, PlanId, PlanSpec } from '../types/hosting';
+import { getPlanMonthlySar, getPlanYearlySar } from '../utils/hostingLogic';
 
 const HERO_IMAGE = '/src/assets/images/hero_server_infrastructure_1798581288030.jpg';
 const CONSOLE_IMAGE = '/src/assets/images/console_container_visual_1798581287567.jpg';
@@ -408,8 +409,11 @@ export function LandingPage({
           <div className="grid grid-cols-1 md:grid-cols-3 gap-5 mb-10">
             {plans.map((plan) => {
               const isFeatured = plan.id === 'pro';
-              const price =
-                billingCycle === 'yearly' ? Math.round(plan.priceYearlyUsd / 12) : plan.priceMonthlyUsd;
+              const monthlySar = getPlanMonthlySar(plan);
+              const yearlySar = getPlanYearlySar(plan);
+              const displayPrice =
+                billingCycle === 'yearly' ? Math.round((yearlySar / 12) * 100) / 100 : monthlySar;
+              const fmtSar = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(2));
               return (
                 <div
                   key={plan.id}
@@ -432,13 +436,14 @@ export function LandingPage({
                   <div className="mb-6 pb-6 border-b border-[#1F2735]">
                     <div className="flex items-baseline gap-1.5">
                       <span className="text-3xl font-bold text-white font-mono tabular-nums" dir="ltr">
-                        ${price}
+                        {fmtSar(displayPrice)}
                       </span>
+                      <span className="text-sm font-semibold text-blue-400">ر.س</span>
                       <span className="text-xs text-slate-400">/ شهرياً</span>
                     </div>
                     {billingCycle === 'yearly' && (
-                      <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums" dir="ltr">
-                        ${plan.priceYearlyUsd} سنوياً
+                      <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
+                        {fmtSar(yearlySar)} ر.س سنوياً
                       </p>
                     )}
                   </div>

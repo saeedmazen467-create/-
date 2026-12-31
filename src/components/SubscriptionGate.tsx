@@ -20,6 +20,7 @@ import type {
   SubscriptionRequestDoc,
 } from '../types/hosting';
 import {
+  getPlanMonthlySar,
   getTimestampMillis,
   isValidActivationCodeFormat,
   normalizeActivationCode,
@@ -318,7 +319,7 @@ export function SubscriptionGate({
                         {plan.maxBots} بوتات · {plan.backupFrequencyAr}
                       </p>
                       <p className="text-xs text-blue-400 font-mono tabular-nums mt-1.5">
-                        {(Math.round(plan.priceMonthlyUsd * 3.75 * 100) / 100).toFixed(2)} ر.س / شهر
+                        {getPlanMonthlySar(plan).toFixed(2)} ر.س / شهر
                       </p>
                     </button>
                   );

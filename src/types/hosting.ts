@@ -15,6 +15,8 @@ export interface PlanSpec {
   audienceAr: string;
   priceMonthlyUsd: number;
   priceYearlyUsd: number;
+  priceMonthlySar?: number;
+  priceYearlySar?: number;
   maxBots: number;
   maxRamMb: number;
   maxStorageMb: number;
